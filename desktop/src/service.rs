@@ -344,6 +344,7 @@ fn service_main(_args: Vec<std::ffi::OsString>) {
                 let _ = service_control_handler::ServiceStatusHandle::set_service_status(h, status(ServiceState::Stopped));
             }
             // Cores are in our kill-on-close job: they die with the process.
+            crate::engine::rivals::resume();
             std::process::exit(0);
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,

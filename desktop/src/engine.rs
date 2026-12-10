@@ -193,6 +193,22 @@ impl Engine {
     /// `mode == None` → headless instance used only for latency tests.
     pub fn start(nodes: &[Node], run: Run) -> Result<Engine, String> {
         let mode = run.mode;
+        let r = Self::start_inner(nodes, run);
+        if r.is_err() {
+            // Nothing is running: give the rivals back and drop configs with server credentials.
+            if mode == Some(Mode::Tun) {
+                rivals::resume();
+            }
+            let suffix = if mode.is_some() { "main" } else { "test" };
+            let dd = data_dir();
+            let _ = std::fs::remove_file(dd.join(format!("sing-box-{suffix}.json")));
+            let _ = std::fs::remove_file(dd.join(format!("xray-{suffix}.json")));
+        }
+        r
+    }
+
+    fn start_inner(nodes: &[Node], run: Run) -> Result<Engine, String> {
+        let mode = run.mode;
         if nodes.is_empty() {
             return Err("Нет серверов — обновите подписку".into());
         }
@@ -320,6 +336,9 @@ impl Drop for Engine {
         }
         #[cfg(windows)]
         win::close(self.job);
+        if self.mode == Some(Mode::Tun) {
+            rivals::resume(); // only does something where the cores ran (service / admin window)
+        }
     }
 }
 
@@ -373,7 +392,7 @@ const CONFLICTS: &[(&str, &str)] = &[
     ("clash-meta.exe", "Clash Meta"),
     ("nekoray.exe", "NekoRay"),
     ("nekobox.exe", "NekoBox"),
-    ("happ.exe", "Happ"),
+    // Happ's window alone is harmless; its tunnel lives in happd (paused by `rivals`).
     ("happd.exe", "Happ (служба)"),
     ("openvpn.exe", "OpenVPN"),
     ("openvpn-gui.exe", "OpenVPN"),
@@ -476,6 +495,7 @@ fn preflight(mode: Mode, port: u16) -> Result<(), String> {
         });
     }
     if mode == Mode::Tun {
+        rivals::pause();
         let others = other_vpns();
         if !others.is_empty() {
             return Err(format!(
@@ -628,4 +648,65 @@ mod win {
             InternetSetOptionW(std::ptr::null(), INTERNET_OPTION_REFRESH, std::ptr::null(), 0);
         }
     }
+}
+
+/// Other VPN clients whose always-on services hold their own TUN adapter. While Pulse runs TUN
+/// they are stopped, and started again when Pulse disconnects. Needs SYSTEM/admin rights, so it
+/// works from the Pulse service or an elevated window; elsewhere it's a no-op.
+pub mod rivals {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const SERVICES: &[&str] = &["HappService"];
+    static PAUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    #[cfg(windows)]
+    pub fn pause() {
+        use windows_service::service::{ServiceAccess, ServiceState};
+        use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+        let Ok(m) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else { return };
+        for &name in SERVICES {
+            let Ok(s) = m.open_service(name, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS) else { continue };
+            if !s.query_status().is_ok_and(|st| st.current_state == ServiceState::Running) {
+                continue;
+            }
+            if let Err(e) = s.stop() {
+                crate::log!("rivals: can't stop {name}: {e}");
+                continue;
+            }
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(10)
+                && s.query_status().is_ok_and(|st| st.current_state != ServiceState::Stopped)
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            crate::log!("rivals: stopped {name} in {} ms", t0.elapsed().as_millis());
+            let mut p = PAUSED.lock().unwrap_or_else(|e| e.into_inner());
+            if !p.iter().any(|n| n == name) {
+                p.push(name.to_string());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn resume() {
+        use windows_service::service::ServiceAccess;
+        use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+        let names = std::mem::take(&mut *PAUSED.lock().unwrap_or_else(|e| e.into_inner()));
+        if names.is_empty() {
+            return;
+        }
+        let Ok(m) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else { return };
+        for name in names {
+            match m.open_service(&name, ServiceAccess::START).and_then(|s| s.start::<&str>(&[])) {
+                Ok(()) => crate::log!("rivals: started {name} again"),
+                Err(e) => crate::log!("rivals: can't start {name}: {e}"),
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn pause() {}
+    #[cfg(not(windows))]
+    pub fn resume() {}
 }
