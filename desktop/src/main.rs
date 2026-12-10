@@ -599,14 +599,12 @@ impl App {
         self.connect_started = Some(Instant::now());
         log!("connect: {mode:?}, {} servers, auto={}", self.nodes.len(), self.settings.auto_server);
         // Without admin rights TUN runs in the Pulse service (installed on first use, one UAC prompt).
+        // TUN goes through the Pulse service unless the window itself already runs as admin.
         let via_service = match self.settings.mode {
             ModePref::Service => true,
-            ModePref::Tun | ModePref::Proxy => false,
-            ModePref::Auto => mode == Mode::Tun && !self.is_admin,
+            ModePref::Proxy => false,
+            ModePref::Tun | ModePref::Auto => mode == Mode::Tun && !self.is_admin,
         };
-        if self.settings.mode == ModePref::Tun && !self.is_admin {
-            return self.relaunch_admin();
-        }
         let old = self.take_engine();
         self.status = Status::Connecting;
         self.applied_net = net_key(&self.settings);
@@ -634,27 +632,6 @@ impl App {
                 Engine::start(&nodes, run)
             };
             let _ = tx.send(Msg::Connected(r, mode));
-            ctx.request_repaint();
-        });
-    }
-
-    /// "Драйвер" picked without admin rights: restart this window elevated (one UAC prompt),
-    /// it connects by itself. Cancelled prompt = an error on the main screen.
-    fn relaunch_admin(&mut self) {
-        drop(self.take_engine());
-        self.status = Status::Connecting;
-        let mut args = String::from("--autoconnect");
-        if let Some(r) = self.ctx.input(|i| i.viewport().outer_rect) {
-            args += &format!(" --pos {},{},{},{}", r.min.x, r.min.y, r.width(), r.height());
-        }
-        log!("connect: TUN direct needs admin, relaunching elevated");
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            if service::run_elevated(&args) {
-                log!("elevated window started, exiting");
-                std::process::exit(0);
-            }
-            let _ = tx.send(Msg::Connected(Err("Запуск от администратора отменён — выберите «Служба», ей права не нужны".into()), Mode::Tun));
             ctx.request_repaint();
         });
     }

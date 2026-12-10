@@ -152,24 +152,6 @@ fn elevated(arg: &str) -> Result<(), String> {
     }
 }
 
-/// Start another `pulse.exe <args>` elevated without waiting. false = UAC cancelled.
-pub fn run_elevated(args: &str) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
-    let w = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let (verb, file, params) = (w("runas".as_ref()), w(exe.as_os_str()), w(args.as_ref()));
-    unsafe {
-        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-        info.lpVerb = verb.as_ptr();
-        info.lpFile = file.as_ptr();
-        info.lpParameters = params.as_ptr();
-        info.nShow = 1; // SW_SHOWNORMAL
-        ShellExecuteExW(&mut info) != 0
-    }
-}
-
 static ELEVATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The UAC prompt was confirmed and the elevated installer is working.

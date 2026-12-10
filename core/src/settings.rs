@@ -5,7 +5,7 @@ pub enum ModePref {
     /// TUN when we have admin rights, otherwise system proxy.
     #[default]
     Auto,
-    /// TUN right in the window process (wintun driver); needs admin rights.
+    /// Old name of `Service` (kept so existing settings still load).
     Tun,
     /// TUN through the Pulse service (runs as SYSTEM), the window needs no admin rights.
     Service,

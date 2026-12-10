@@ -2047,32 +2047,31 @@ fn service_row(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// "Способ подключения": four cards. The one carrying the live connection gets a green dot.
+/// "Способ подключения": three cards. The one carrying the live connection gets a green dot.
 fn method_cards(app: &mut App, ui: &mut Ui) {
     let opts = [
         (ModePref::Auto, "zap", "Авто", "Служба, если есть,", "иначе прокси"),
         (ModePref::Service, "shield", "Служба", "TUN для всех программ,", "без прав администратора"),
-        (ModePref::Tun, "gauge", "Драйвер", "TUN прямо в окне,", "нужен администратор"),
         (ModePref::Proxy, "globe", "Прокси", "Только системный", "прокси, без TUN"),
     ];
     let live = match (&app.status, app.engine.as_ref()) {
         (Status::On { mode: Mode::Proxy, .. }, _) => Some(ModePref::Proxy),
-        (Status::On { mode: Mode::Tun, .. }, Some(e)) if e.is_remote() => Some(ModePref::Service),
-        (Status::On { mode: Mode::Tun, .. }, _) => Some(ModePref::Tun),
+        (Status::On { mode: Mode::Tun, .. }, _) => Some(ModePref::Service),
         _ => None,
     };
     let w = ui.available_width();
-    let cols = if w >= 560.0 { 4 } else { 2 };
+    let cols = if w >= 420.0 { 3 } else { 1 };
     let gap = 10.0;
     let ch = 104.0;
-    let rows = 4 / cols;
+    let rows = opts.len().div_ceil(cols);
     let (r, _) = ui.allocate_exact_size(vec2(w, rows as f32 * ch + (rows - 1) as f32 * gap), Sense::hover());
     let cw = (w - gap * (cols - 1) as f32) / cols as f32;
     for (k, (m, ic, title, l1, l2)) in opts.into_iter().enumerate() {
         let (col, row) = (k % cols, k / cols);
         let base = Rect::from_min_size(pos2(r.left() + col as f32 * (cw + gap), r.top() + row as f32 * (ch + gap)), vec2(cw, ch));
         let resp = ui.interact(base, Id::unique(("method", k)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let sel = anim(ui, ("method-s", k), app.settings.mode == m, MED);
+        let cur = if app.settings.mode == ModePref::Tun { ModePref::Service } else { app.settings.mode };
+        let sel = anim(ui, ("method-s", k), cur == m, MED);
         let hv = anim(ui, ("method-h", k), resp.hovered(), FAST);
         let press = anim(ui, ("method-p", k), resp.is_pointer_button_down_on(), FAST);
         let cr = base.shrink(press * 2.0).translate(vec2(0.0, -hv * 2.0 * (1.0 - press)));
@@ -2093,10 +2092,10 @@ fn method_cards(app: &mut App, ui: &mut Ui) {
         text(ui, pos2(x, cr.top() + 58.0), Align2::LEFT_CENTER, title, semi(14.0), TEXT, cw - 28.0);
         text(ui, pos2(x, cr.top() + 75.0), Align2::LEFT_CENTER, l1, regular(11.5), mix(FAINT, MUTED, sel), cw - 24.0);
         text(ui, pos2(x, cr.top() + 89.0), Align2::LEFT_CENTER, l2, regular(11.5), mix(FAINT, MUTED, sel), cw - 24.0);
-        if resp.clicked() && app.settings.mode != m {
+        if resp.clicked() && cur != m {
             app.settings.mode = m;
             app.save();
-            // Switch right away; "Драйвер" without admin rights restarts the window elevated.
+            // Switch right away.
             if app.engine.is_some() || matches!(app.status, Status::Connecting) {
                 app.connect();
             }
@@ -2112,9 +2111,7 @@ fn settings_general(app: &mut App, ui: &mut Ui) {
         ModePref::Auto if app.is_admin => "Сейчас TUN: окно запущено от администратора.",
         ModePref::Auto if app.service == ServiceState::Running => "Сейчас TUN через службу Pulse: через VPN идут все программы и игры.",
         ModePref::Auto => "Сейчас системный прокси. Установите службу ниже, и Авто перейдёт на TUN.",
-        ModePref::Service => "Служба Pulse держит виртуальный адаптер (wintun) от имени системы. Через VPN идут все программы и игры, окну права не нужны.",
-        ModePref::Tun if app.is_admin => "TUN прямо в этом окне: служба не нужна, окно запущено от администратора.",
-        ModePref::Tun => "При подключении окно перезапустится от администратора (один запрос Windows). Без запроса — выберите «Служба».",
+        ModePref::Service | ModePref::Tun => "Служба Pulse держит виртуальный адаптер (wintun) от имени системы. Через VPN идут все программы и игры, окну права не нужны.",
         ModePref::Proxy => "Системный HTTP/SOCKS-прокси на 127.0.0.1. Браузеры и большинство программ, но игры и часть приложений его игнорируют.",
     };
     para(ui, hint, regular(12.5), MUTED, 3);
