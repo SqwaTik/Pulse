@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[macro_use]
+mod log;
 mod engine;
 mod service;
 mod ui;
@@ -35,6 +37,9 @@ pub enum Msg {
     Update(Result<Option<update::Ready>, String>),
 }
 
+/// Full latency check of all servers: at start and then this often (it's hundreds of probes).
+const PING_EVERY: Duration = Duration::from_secs(60 * 60);
+
 /// How often GitHub is asked for a new release.
 const UPDATE_EVERY: Duration = Duration::from_secs(30 * 60);
 
@@ -56,6 +61,10 @@ pub enum Status {
 }
 
 pub struct App {
+    pub frames: log::Frames,
+    pub connect_started: Option<Instant>,
+    /// When the last full ping run finished.
+    pub pinged_at: Option<Instant>,
     pub settings: Settings,
     pub screen: Screen,
     pub info: Option<SubInfo>,
@@ -184,6 +193,14 @@ pub fn looks_like_sub(s: &str) -> bool {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, autoconnect: bool, updated: Option<String>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        if let Some(gl) = cc.gl.as_ref() {
+            use eframe::glow::HasContext;
+            let (v, r, ver) = unsafe {
+                (gl.get_parameter_string(eframe::glow::VENDOR), gl.get_parameter_string(eframe::glow::RENDERER), gl.get_parameter_string(eframe::glow::VERSION))
+            };
+            log!("gpu: {v} | {r} | {ver}");
+        }
+        log!("scale {:.2}", cc.egui_ctx.pixels_per_point());
         ui::setup_style(&cc.egui_ctx);
         let settings = load_settings();
         let (tx, rx) = channel();
@@ -196,6 +213,9 @@ impl App {
         // A crash could have left the system proxy pointing at us.
         engine::reset_stale_proxy(settings.proxy_port);
         let mut app = App {
+            frames: log::Frames::default(),
+            connect_started: None,
+            pinged_at: None,
             connect_after_load: autoconnect || settings.connect_on_start,
             settings,
             screen: Screen::Main,
@@ -268,7 +288,13 @@ impl App {
         let (url, hwid, tx, ctx) =
             (self.settings.sub_url.clone(), self.hwid.clone(), self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Sub(pulse_core::fetch(&url, &hwid)));
+            let t0 = Instant::now();
+            let r = pulse_core::fetch(&url, &hwid);
+            match &r {
+                Ok(s) => log!("subscription: {} servers in {} ms", s.nodes.len(), t0.elapsed().as_millis()),
+                Err(e) => log!("subscription failed after {} ms: {e}", t0.elapsed().as_millis()),
+            }
+            let _ = tx.send(Msg::Sub(r));
             ctx.request_repaint();
         });
     }
@@ -338,6 +364,8 @@ impl App {
             return;
         }
         let mode = self.resolve_mode();
+        self.connect_started = Some(Instant::now());
+        log!("connect: {mode:?}, {} servers, auto={}", self.nodes.len(), self.settings.auto_server);
         // Without admin rights TUN runs in the Pulse service (installed on first use, one UAC prompt).
         let via_service = mode == Mode::Tun && !self.is_admin;
         let old = self.take_engine();
@@ -391,6 +419,9 @@ impl App {
 
     /// Stop the core without blocking the UI (killing it and restoring the proxy takes time).
     pub fn disconnect(&mut self) {
+        if self.engine.is_some() {
+            log!("disconnect");
+        }
         if let Some(e) = self.take_engine() {
             let lock = self.core_lock.clone();
             std::thread::spawn(move || {
@@ -527,7 +558,11 @@ impl App {
         let nodes = self.nodes.clone();
         let api = self.engine.as_ref().map(|e| e.api.clone());
         let net = NetOpts::from(&self.settings);
-        let (threads, timeout) = (self.settings.ping_threads as usize, self.settings.ping_timeout_ms);
+        let (mut threads, timeout) = (self.settings.ping_threads as usize, self.settings.ping_timeout_ms);
+        if api.is_some() {
+            threads = threads.min(4); // through the live tunnel: gently
+        }
+        log!("ping: {} servers, {} threads, {}", self.nodes.len(), threads, if api.is_some() { "via tunnel" } else { "test core" });
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let mut _headless = None;
@@ -656,6 +691,7 @@ impl App {
                     }
                     // Hot-reload the running core with the new server list.
                     if let Status::On { .. } = self.status {
+                        log!("server list changed ({} -> {}) — restarting core", b.len(), a.len());
                         self.connect();
                     }
                 }
@@ -675,6 +711,7 @@ impl App {
                 self.connect_after_load = false;
             }
             Msg::Connected(Ok(e), mode) => {
+                log!("connected {mode:?} in {} ms", self.connect_started.map_or(0, |t| t.elapsed().as_millis()));
                 self.service = service::state();
                 if !matches!(self.status, Status::Connecting) {
                     return; // cancelled meanwhile; dropping `e` stops it
@@ -686,12 +723,13 @@ impl App {
                 self.notice = None;
                 self.poll_auto();
                 self.check_current();
-                // Fresh real delays through the running core also feed urltest's choice.
-                if !self.pinging {
+                // Only if this session never pinged yet; afterwards once an hour (see `tick`).
+                if !self.pinging && self.pinged_at.is_none() {
                     self.ping_all();
                 }
             }
-            Msg::Connected(Err(err), _) => {
+            Msg::Connected(Err(err), mode) => {
+                log!("connect {mode:?} failed after {} ms: {err}", self.connect_started.map_or(0, |t| t.elapsed().as_millis()));
                 self.service = service::state();
                 if matches!(self.status, Status::Connecting) {
                     self.status = Status::Error(err);
@@ -713,6 +751,8 @@ impl App {
             Msg::PingDone(g) => {
                 if g == self.ping_gen {
                     self.pinging = false;
+                    self.pinged_at = Some(Instant::now());
+                    log!("ping done: {}/{} answered", self.pings.values().filter(|d| d.is_some()).count(), self.nodes.len());
                     self.sort_by_ping();
                     if self.engine.is_some() {
                         self.poll_auto();
@@ -722,12 +762,18 @@ impl App {
             Msg::AutoNow(n) => self.auto_now = n,
             Msg::HealthOk => self.checking = false,
             Msg::Lost => {
+                log!("health: current server stopped answering");
                 self.checking = false;
                 if self.engine.is_some() && self.try_reconnect() {
                     self.notice = Some(("Связь пропала — переподключаемся".into(), Instant::now()));
                 }
             }
             Msg::Update(r) => {
+                match &r {
+                    Ok(Some(u)) => log!("update: v{} downloaded, applying", u.version),
+                    Ok(None) => log!("update: up to date"),
+                    Err(e) => log!("update failed: {e}"),
+                }
                 self.update_busy = false;
                 match r {
                     Ok(Some(ready)) => self.apply_update(ready),
@@ -736,6 +782,7 @@ impl App {
                 }
             }
             Msg::Service(r) => {
+                log!("service install/remove: {:?}", r);
                 self.service_busy = false;
                 self.service = service::state();
                 if let Err(e) = r {
@@ -743,6 +790,7 @@ impl App {
                 }
             }
             Msg::Dead(key) => {
+                log!("health: selected server dead");
                 self.checking = false;
                 let still = !self.settings.auto_server && self.settings.selected == key && self.engine.is_some();
                 if still {
@@ -767,6 +815,11 @@ impl App {
         }
         if self.settings.auto_update && !self.update_busy && self.last_update_check.is_none_or(|t| t.elapsed() >= UPDATE_EVERY) {
             self.check_update();
+        }
+        if !self.pinging && !self.nodes.is_empty() && !matches!(self.status, Status::Connecting)
+            && self.pinged_at.is_some_and(|t| t.elapsed() >= PING_EVERY)
+        {
+            self.ping_all();
         }
         if self.engine.is_some() && self.last_auto_poll.elapsed() > Duration::from_secs(5) {
             self.poll_auto();
@@ -801,6 +854,7 @@ impl App {
         }
         if let Some(e) = &mut self.engine {
             if !e.is_running() {
+                log!("core stopped unexpectedly");
                 // Core crashed or the service restarted: bring the tunnel back by itself.
                 if self.try_reconnect() {
                     self.notice = Some(("Соединение оборвалось — переподключились".into(), Instant::now()));
@@ -851,8 +905,10 @@ impl App {
     fn try_reconnect(&mut self) -> bool {
         self.reconnects.retain(|t| t.elapsed() < Duration::from_secs(120));
         if self.reconnects.len() >= 3 {
+            log!("reconnect budget spent");
             return false;
         }
+        log!("auto-reconnect #{}", self.reconnects.len() + 1);
         self.reconnects.push(Instant::now());
         self.connect();
         true
@@ -861,12 +917,21 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let t0 = Instant::now();
         self.tick();
+        let t1 = Instant::now();
         if ui.input(|i| i.viewport().close_requested()) {
             // Synchronous on exit: the system proxy must be restored before we go.
             drop(self.take_engine());
         }
         ui::draw(self, ui);
+        let what = match (&self.screen, &self.status) {
+            (Screen::Settings, _) => "settings",
+            (_, Status::On { .. }) => "main/on",
+            (_, Status::Connecting) => "main/connecting",
+            _ => "main",
+        };
+        self.frames.record((t1 - t0).as_secs_f32() * 1000.0, t1.elapsed().as_secs_f32() * 1000.0, what);
         // Idle = no frames. Only the live timer/speed need a steady tick; animations and
         // background messages request their own repaints.
         let ctx = ui.ctx();
@@ -897,6 +962,8 @@ fn main() -> eframe::Result {
         "--sign-release" => std::process::exit(update::sign_cli()),
         _ => {}
     }
+    log::init();
+    log!("—— Pulse {} start, args {:?}", env!("CARGO_PKG_VERSION"), std::env::args().skip(1).filter(|a| !a.contains("://")).collect::<Vec<_>>());
     let args: Vec<String> = std::env::args().collect();
     let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let autoconnect = args.iter().any(|a| a == "--autoconnect");

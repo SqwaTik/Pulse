@@ -267,6 +267,9 @@ impl Engine {
                 }));
             }
             if eng.api.alive() {
+                // The cores have read their configs: don't leave server credentials on disk.
+                let _ = std::fs::remove_file(&cfg);
+                let _ = std::fs::remove_file(dd.join(format!("xray-{suffix}.json")));
                 return Ok(eng);
             }
             std::thread::sleep(Duration::from_millis(80));

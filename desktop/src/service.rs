@@ -352,6 +352,8 @@ fn service_main(_args: Vec<std::ffi::OsString>) {
     let Ok(h) = service_control_handler::register(NAME, handler) else { return };
     let _ = h.set_service_status(status(ServiceState::Running));
     let _ = STATUS.set(h);
+    crate::log::init();
+    log!("—— service {} start", env!("CARGO_PKG_VERSION"));
     crate::update::cleanup();
     serve();
 }
@@ -361,6 +363,7 @@ static STATUS: std::sync::OnceLock<windows_service::service_control_handler::Ser
 
 /// Replace our own exe with a signed newer release, then stop (the window starts us again).
 fn self_update(f: &mut std::fs::File, from: &str, sig: &str) {
+    log!("self-update requested");
     let bytes = match std::fs::read(from) {
         Ok(b) if b.len() < (128 << 20) => b,
         _ => return fail(f, "update: нет файла"),
@@ -541,9 +544,14 @@ fn handle_client(f: &mut std::fs::File) -> std::io::Result<()> {
     }
     let want = crate::wanted_rules_net(&run.net);
     engine::update_rules(&want);
+    let t0 = Instant::now();
     let mut eng = match Engine::start(&req.nodes, run) {
-        Ok(e) => e,
+        Ok(e) => {
+            log!("tun started: {} servers in {} ms", req.nodes.len(), t0.elapsed().as_millis());
+            e
+        }
         Err(e) => {
+            log!("tun start failed: {e}");
             fail(f, e);
             return Ok(());
         }
@@ -573,6 +581,7 @@ fn handle_client(f: &mut std::fs::File) -> std::io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+    log!("tun stopped (core alive: {})", eng.is_running());
     drop(eng);
     let _ = f.write_all(b"\n"); // "stopped" for a window waiting in Remote::stop
     Ok(())

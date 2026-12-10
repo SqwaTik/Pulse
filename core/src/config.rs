@@ -5,6 +5,8 @@ use crate::sub::{Node, Outbound};
 use serde_json::{json, Value};
 
 pub const AUTO_TAG: &str = "auto";
+/// Most servers the automatic choice rotates between.
+const AUTO_MAX: usize = 25;
 pub const SELECT_TAG: &str = "proxy";
 pub const TEST_URL: &str = "https://www.gstatic.com/generate_204";
 
@@ -196,7 +198,9 @@ pub fn singbox_config(nodes: &[Node], o: &BuildOpts) -> Value {
         auto_tags.push((rank, i));
     }
     auto_tags.sort();
-    let auto_tags: Vec<String> = auto_tags.into_iter().map(|(_, i)| tag(i)).collect();
+    // urltest probes every member each interval: with hundreds of servers that is a burst of
+    // handshakes (ping spikes in games). The best known candidates are plenty.
+    let auto_tags: Vec<String> = auto_tags.into_iter().take(AUTO_MAX).map(|(_, i)| tag(i)).collect();
     let default = if o.auto || !tags.contains(&tag(o.selected)) {
         AUTO_TAG.to_string()
     } else {
@@ -205,7 +209,7 @@ pub fn singbox_config(nodes: &[Node], o: &BuildOpts) -> Value {
     let mut sel_list = vec![AUTO_TAG.to_string()];
     sel_list.extend(tags.iter().cloned());
     outbounds.insert(0, json!({ "type": "urltest", "tag": AUTO_TAG, "outbounds": auto_tags,
-        "url": TEST_URL, "interval": "5m", "tolerance": 50, "idle_timeout": "30m",
+        "url": TEST_URL, "interval": "1h", "tolerance": 50, "idle_timeout": "30m",
         "interrupt_exist_connections": false }));
     outbounds.insert(0, json!({ "type": "selector", "tag": SELECT_TAG, "outbounds": sel_list,
         "default": default, "interrupt_exist_connections": true }));

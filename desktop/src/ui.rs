@@ -1741,4 +1741,8 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
     ui.add_space(28.0);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
     text(ui, r.left_center(), Align2::LEFT_CENTER, &format!("Pulse {} · sing-box + Xray", env!("CARGO_PKG_VERSION")), regular(11.5), FAINT, r.width());
+    let lr = Rect::from_min_size(pos2(r.right() - 110.0, r.center().y - 15.0), vec2(110.0, 30.0));
+    if small_button(ui, "open-log", lr, "Открыть лог").clicked() {
+        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", crate::log::file().display())).spawn();
+    }
 }
