@@ -1,0 +1,924 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod engine;
+mod service;
+mod ui;
+mod update;
+
+use engine::{Engine, Mode, Run};
+use pulse_core::{ModePref, NetOpts, Node, Settings, SubInfo, Subscription};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+include!(concat!(env!("OUT_DIR"), "/flags.rs"));
+
+/// Subscription is refreshed silently this often (and on every start).
+const REFRESH_EVERY: Duration = Duration::from_secs(60);
+
+pub enum Msg {
+    Sub(Result<Subscription, String>),
+    Connected(Result<Engine, String>, Mode),
+    Ping(u64, usize, String, Option<u32>),
+    PingDone(u64),
+    AutoNow(Option<usize>),
+    /// The manually chosen server (by key) failed two checks in a row through the running core.
+    Dead(String),
+    HealthOk,
+    /// Auto mode: the server the core is using stopped answering (network dropped / changed).
+    Lost,
+    /// Service install/remove finished.
+    Service(Result<(), String>),
+    /// Background update check finished.
+    Update(Result<Option<update::Ready>, String>),
+}
+
+/// How often GitHub is asked for a new release.
+const UPDATE_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// How often the manually chosen server is re-checked while connected.
+const HEALTH_EVERY: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Main,
+    Settings,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Status {
+    Off,
+    Connecting,
+    On { since: Instant, mode: Mode },
+    Error(String),
+}
+
+pub struct App {
+    pub settings: Settings,
+    pub screen: Screen,
+    pub info: Option<SubInfo>,
+    pub nodes: Vec<Node>,
+    pub sub_error: Option<String>,
+    pub fetching: bool,
+    pub last_fetch: Option<Instant>,
+    pub pings: HashMap<String, Option<u32>>,
+    /// `pings` indexed by node position (no string formatting per frame).
+    pub ping_idx: Vec<Option<Option<u32>>>,
+    /// Bumped whenever nodes or pings change; the UI caches derived lists on it.
+    pub rev: u64,
+    /// Serialises core shutdown (in the background) with the next start.
+    core_lock: Arc<std::sync::Mutex<()>>,
+    pub pinging: bool,
+    /// Bumped on every ping run; stale results from a cancelled run are ignored.
+    ping_gen: u64,
+    ping_cancel: Arc<AtomicBool>,
+    pub ping_progress: (usize, usize),
+    /// Expanded country groups in the server list.
+    pub expanded: HashSet<String>,
+    pub focus_search: bool,
+    /// Display order of node indices (sorted by ping once a ping run finishes).
+    pub order: Vec<usize>,
+    pub engine: Option<Engine>,
+    pub status: Status,
+    pub auto_now: Option<usize>,
+    pub last_auto_poll: Instant,
+    pub search: String,
+    pub url_input: String,
+    pub up: Arc<AtomicU64>,
+    pub down: Arc<AtomicU64>,
+    traffic_stop: Arc<AtomicBool>,
+    pub hwid: String,
+    pub is_admin: bool,
+    /// Pulse service (runs TUN for us without admin rights).
+    pub service: service::State,
+    /// Install/remove of the service in progress.
+    pub service_busy: bool,
+    /// Connect as soon as the subscription is loaded.
+    connect_after_load: bool,
+    /// `net_key` of the settings the running core was started with.
+    pub applied_net: String,
+    /// Running programs for the per-app picker (filled in the background).
+    pub processes: Arc<std::sync::Mutex<Vec<String>>>,
+    pub app_input: String,
+    pub dns_input: String,
+    pub dns_custom: bool,
+    pub port_input: String,
+    /// Short message shown under the connect button (e.g. "server died, switched").
+    pub notice: Option<(String, Instant)>,
+    pub last_update_check: Option<Instant>,
+    pub update_busy: bool,
+    last_health: Instant,
+    /// Recent automatic reconnects (to give up after a few instead of looping).
+    reconnects: Vec<Instant>,
+    checking: bool,
+    /// Changed network settings waiting to be applied (key, when they last changed).
+    pending_net: Option<(String, Instant)>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    pub ctx: egui::Context,
+}
+
+fn settings_path() -> std::path::PathBuf {
+    engine::data_dir().join("settings.json")
+}
+
+/// Rule sets the current settings need.
+pub fn wanted_rules(s: &Settings) -> Vec<&'static str> {
+    wanted_rules_net(&NetOpts::from(s))
+}
+
+pub fn wanted_rules_net(s: &NetOpts) -> Vec<&'static str> {
+    let mut v = vec![];
+    if s.ru_direct {
+        v.extend(["geosite-ru", "geoip-ru"]);
+    }
+    if s.block_ads {
+        v.push("geosite-ads");
+    }
+    v
+}
+
+/// Fingerprint of everything that needs a core restart to take effect.
+pub fn net_key(s: &Settings) -> String {
+    format!("{:?}|{}", NetOpts::from(s), s.proxy_port)
+}
+
+/// Accepts `https://host/path`, `tls://host[:port]`, `quic://…`, `h3://…`, `tcp://…`, `udp://…` or a bare IP.
+pub fn valid_dns(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() || s.contains(char::is_whitespace) {
+        return false;
+    }
+    match s.split_once("://") {
+        Some((scheme, rest)) => {
+            matches!(scheme, "https" | "tls" | "quic" | "h3" | "tcp" | "udp")
+                && !rest.is_empty()
+                && !rest.starts_with('/')
+        }
+        None => s.parse::<std::net::IpAddr>().is_ok(),
+    }
+}
+
+fn load_settings() -> Settings {
+    std::fs::read(settings_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
+        .map(|mut s| {
+            s.sanitize();
+            s
+        })
+        .unwrap_or_default()
+}
+
+pub fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
+pub fn looks_like_sub(s: &str) -> bool {
+    let s = s.trim();
+    (s.starts_with("https://") || s.starts_with("http://")) && !s.contains(char::is_whitespace)
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, autoconnect: bool, updated: Option<String>) -> Self {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        ui::setup_style(&cc.egui_ctx);
+        let settings = load_settings();
+        let (tx, rx) = channel();
+        let mut url_input = settings.sub_url.clone();
+        if url_input.is_empty() {
+            if let Some(c) = clipboard_text().filter(|c| looks_like_sub(c)) {
+                url_input = c.trim().to_string();
+            }
+        }
+        // A crash could have left the system proxy pointing at us.
+        engine::reset_stale_proxy(settings.proxy_port);
+        let mut app = App {
+            connect_after_load: autoconnect || settings.connect_on_start,
+            settings,
+            screen: Screen::Main,
+            info: None,
+            nodes: vec![],
+            sub_error: None,
+            fetching: false,
+            last_fetch: None,
+            pings: HashMap::new(),
+            ping_idx: vec![],
+            rev: 0,
+            core_lock: Arc::new(std::sync::Mutex::new(())),
+            pinging: false,
+            ping_gen: 0,
+            ping_cancel: Arc::new(AtomicBool::new(false)),
+            ping_progress: (0, 0),
+            expanded: HashSet::new(),
+            focus_search: false,
+            order: vec![],
+            engine: None,
+            status: Status::Off,
+            auto_now: None,
+            last_auto_poll: Instant::now(),
+            search: String::new(),
+            url_input,
+            up: Arc::new(AtomicU64::new(0)),
+            down: Arc::new(AtomicU64::new(0)),
+            traffic_stop: Arc::new(AtomicBool::new(false)),
+            applied_net: String::new(),
+            processes: Arc::new(std::sync::Mutex::new(vec![])),
+            app_input: String::new(),
+            dns_input: String::new(),
+            dns_custom: false,
+            port_input: String::new(),
+            notice: updated.map(|v| (format!("Pulse обновлён до v{v}"), Instant::now())),
+            last_update_check: None,
+            update_busy: false,
+            last_health: Instant::now(),
+            reconnects: Vec::new(),
+            checking: false,
+            pending_net: None,
+            hwid: engine::hwid(),
+            is_admin: engine::is_admin(),
+            service: service::state(),
+            service_busy: false,
+            tx,
+            rx,
+            ctx: cc.egui_ctx.clone(),
+        };
+        if !app.settings.sub_url.is_empty() {
+            app.refresh();
+        }
+        app.prefetch_rules();
+        app
+    }
+
+    pub fn save(&self) {
+        if let Ok(b) = serde_json::to_vec_pretty(&self.settings) {
+            let _ = std::fs::write(settings_path(), b);
+        }
+    }
+
+    /// Fetch the subscription in the background.
+    pub fn refresh(&mut self) {
+        if self.fetching || self.settings.sub_url.is_empty() {
+            return;
+        }
+        self.fetching = true;
+        self.last_fetch = Some(Instant::now());
+        let (url, hwid, tx, ctx) =
+            (self.settings.sub_url.clone(), self.hwid.clone(), self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Sub(pulse_core::fetch(&url, &hwid)));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn set_subscription(&mut self, url: String) {
+        self.settings.sub_url = url.trim().to_string();
+        self.save();
+        self.nodes.clear();
+        self.info = None;
+        self.pings.clear();
+        self.order.clear();
+        self.reindex();
+        self.sub_error = None;
+        self.fetching = false;
+        self.refresh();
+    }
+
+    /// Rebuild `ping_idx` from `pings` after nodes or many pings changed.
+    pub fn reindex(&mut self) {
+        self.ping_idx = self.nodes.iter().map(|n| self.pings.get(&n.key()).copied()).collect();
+        self.rev += 1;
+    }
+
+    pub fn selected_index(&self) -> Option<usize> {
+        self.nodes.iter().position(|n| n.key() == self.settings.selected)
+    }
+
+    /// Node currently carrying traffic (or that will, once connected).
+    pub fn current_index(&self) -> Option<usize> {
+        if self.settings.auto_server {
+            self.auto_now.or_else(|| self.best_pinged())
+        } else {
+            self.selected_index()
+        }
+    }
+
+    fn best_pinged(&self) -> Option<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| self.pings.get(&n.key()).copied().flatten().map(|p| (i, p)))
+            .min_by_key(|(_, p)| *p)
+            .map(|(i, _)| i)
+    }
+
+    pub fn resolve_mode(&self) -> Mode {
+        match self.settings.mode {
+            ModePref::Tun => Mode::Tun,
+            ModePref::Proxy => Mode::Proxy,
+            ModePref::Auto => {
+                if self.is_admin || self.service == service::State::Running {
+                    Mode::Tun
+                } else {
+                    Mode::Proxy
+                }
+            }
+        }
+    }
+
+    pub fn connect(&mut self) {
+        if matches!(self.status, Status::Connecting) {
+            return;
+        }
+        if self.nodes.is_empty() {
+            self.connect_after_load = true;
+            self.refresh();
+            return;
+        }
+        let mode = self.resolve_mode();
+        // Without admin rights TUN runs in the Pulse service (installed on first use, one UAC prompt).
+        let via_service = mode == Mode::Tun && !self.is_admin;
+        let old = self.take_engine();
+        self.status = Status::Connecting;
+        self.applied_net = net_key(&self.settings);
+        let nodes = self.nodes.clone();
+        let lock = self.core_lock.clone();
+        let run = Run {
+            mode: Some(mode),
+            selected: self.selected_index().unwrap_or(0),
+            auto: self.settings.auto_server || self.selected_index().is_none(),
+            bypass_lan: self.settings.bypass_lan,
+            prefer: self.by_ping(),
+            port: self.settings.proxy_port,
+            net: NetOpts::from(&self.settings),
+        };
+        let want = wanted_rules(&self.settings);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _g = lock.lock();
+            drop(old);
+            // Fresh files only download once a week; the first time this waits a few seconds.
+            let r = if via_service {
+                service::start_remote(&nodes, run)
+            } else {
+                engine::update_rules(&want);
+                Engine::start(&nodes, run)
+            };
+            let _ = tx.send(Msg::Connected(r, mode));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Install (`true`) or remove the Pulse service in the background (UAC prompt).
+    pub fn set_service(&mut self, install: bool) {
+        if self.service_busy {
+            return;
+        }
+        if !install && self.engine.as_ref().is_some_and(|e| e.mode == Some(Mode::Tun)) && !self.is_admin {
+            self.disconnect();
+        }
+        self.service_busy = true;
+        let (tx, ctx, lock) = (self.tx.clone(), self.ctx.clone(), self.core_lock.clone());
+        std::thread::spawn(move || {
+            let _g = lock.lock();
+            let r = if install { service::install() } else { service::uninstall() };
+            let _ = tx.send(Msg::Service(r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Stop the core without blocking the UI (killing it and restoring the proxy takes time).
+    pub fn disconnect(&mut self) {
+        if let Some(e) = self.take_engine() {
+            let lock = self.core_lock.clone();
+            std::thread::spawn(move || {
+                let _g = lock.lock();
+                drop(e);
+            });
+        }
+        if !matches!(self.status, Status::Error(_)) {
+            self.status = Status::Off;
+        }
+    }
+
+    /// Detach the running core (caller decides where it is dropped).
+    fn take_engine(&mut self) -> Option<Engine> {
+        if self.engine.is_some() && self.pinging {
+            // That run was going through the core we're about to stop.
+            self.ping_cancel.store(true, Ordering::Relaxed);
+            self.ping_gen += 1;
+            self.pinging = false;
+        }
+        self.traffic_stop.store(true, Ordering::Relaxed);
+        self.auto_now = None;
+        self.up.store(0, Ordering::Relaxed);
+        self.down.store(0, Ordering::Relaxed);
+        self.engine.take()
+    }
+
+    /// Connect as soon as the (re)loaded subscription arrives.
+    pub fn connect_soon(&mut self) {
+        self.connect_after_load = true;
+    }
+
+    /// Start downloading the rule sets the current settings need.
+    pub fn prefetch_rules(&self) {
+        let want = wanted_rules(&self.settings);
+        if !want.is_empty() {
+            std::thread::spawn(move || engine::update_rules(&want));
+        }
+    }
+
+    pub fn add_app(&mut self, name: String) {
+        let name = name.trim().trim_matches('"').to_string();
+        if name.is_empty() || self.settings.apps.iter().any(|a| a.eq_ignore_ascii_case(&name)) {
+            return;
+        }
+        self.settings.apps.push(name);
+        self.save();
+    }
+
+    /// Refresh the running-programs list for the per-app picker.
+    pub fn load_processes(&self) {
+        let (list, ctx) = (self.processes.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let v = engine::running_apps();
+            if let Ok(mut l) = list.lock() {
+                *l = v;
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn open_settings(&mut self) {
+        self.url_input = self.settings.sub_url.clone();
+        self.screen = Screen::Settings;
+    }
+
+    pub fn toggle(&mut self) {
+        match self.status {
+            Status::On { .. } | Status::Connecting => {
+                self.disconnect();
+                self.status = Status::Off;
+            }
+            _ => self.connect(),
+        }
+    }
+
+    /// `None` → automatic best server.
+    pub fn choose(&mut self, idx: Option<usize>) {
+        match idx {
+            Some(i) => {
+                self.settings.auto_server = false;
+                self.settings.selected = self.nodes[i].key();
+            }
+            None => self.settings.auto_server = true,
+        }
+        self.save();
+        if let Some(e) = &self.engine {
+            let api = e.api.clone();
+            std::thread::spawn(move || {
+                let _ = api.select(idx);
+            });
+            if idx.is_none() {
+                self.poll_auto();
+            }
+        } else if !matches!(self.status, Status::Connecting) {
+            self.connect();
+        }
+    }
+
+    /// Node indices with a known ping, fastest first.
+    pub fn by_ping(&self) -> Vec<usize> {
+        let mut v: Vec<(u32, usize)> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| self.pings.get(&n.key()).copied().flatten().map(|p| (p, i)))
+            .collect();
+        v.sort();
+        v.into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// Measure real latency of every server (through the running core, or a short-lived
+    /// headless one). Calling it again cancels the current run and starts over.
+    pub fn ping_all(&mut self) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        self.ping_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ping_cancel = cancel.clone();
+        self.ping_gen += 1;
+        let gen = self.ping_gen;
+        self.pinging = true;
+        self.ping_progress = (0, self.nodes.len());
+        // Probe the current / previously-fast servers first so the useful numbers land first.
+        let mut queue = self.by_ping();
+        if let Some(c) = self.current_index() {
+            queue.retain(|&i| i != c);
+            queue.insert(0, c);
+        }
+        let seen: HashSet<usize> = queue.iter().copied().collect();
+        queue.extend((0..self.nodes.len()).filter(|i| !seen.contains(i)));
+        let keys: Vec<String> = self.nodes.iter().map(|n| n.key()).collect();
+        let nodes = self.nodes.clone();
+        let api = self.engine.as_ref().map(|e| e.api.clone());
+        let net = NetOpts::from(&self.settings);
+        let (threads, timeout) = (self.settings.ping_threads as usize, self.settings.ping_timeout_ms);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let mut _headless = None;
+            let api = match api {
+                Some(a) => a,
+                None => {
+                    let run = Run { mode: None, selected: 0, auto: true, bypass_lan: true, prefer: vec![], port: 0, net };
+                    match Engine::start(&nodes, run) {
+                        Ok(e) => {
+                            let a = e.api.clone();
+                            _headless = Some(e);
+                            a
+                        }
+                        Err(_) => {
+                            let _ = tx.send(Msg::PingDone(gen));
+                            ctx.request_repaint();
+                            return;
+                        }
+                    }
+                }
+            };
+            let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (queue, keys) = (Arc::new(queue), Arc::new(keys));
+            let workers: Vec<_> = (0..threads.clamp(1, 32))
+                .map(|_| {
+                    let (api, queue, keys, next, tx, ctx, cancel) = (
+                        api.clone(), queue.clone(), keys.clone(), next.clone(), tx.clone(), ctx.clone(), cancel.clone(),
+                    );
+                    std::thread::spawn(move || loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&i) = queue.get(k) else { break };
+                        let d = api.delay(i, timeout);
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let _ = tx.send(Msg::Ping(gen, i, keys[i].clone(), d));
+                        // Coalesce: hundreds of results must not mean hundreds of frames.
+                        ctx.request_repaint_after(Duration::from_millis(120));
+                    })
+                })
+                .collect();
+            for w in workers {
+                let _ = w.join();
+            }
+            let _ = tx.send(Msg::PingDone(gen));
+            ctx.request_repaint();
+            // `_headless` dropped here → the test core is killed right away.
+        });
+    }
+
+    /// Verify the manually chosen server really carries traffic. Two failed checks in a row
+    /// (through the running core) → `Msg::Dead`, and we fall back to the fastest server.
+    fn check_current(&mut self) {
+        self.last_health = Instant::now();
+        if self.checking {
+            return;
+        }
+        let auto = self.settings.auto_server;
+        let idx = if auto { self.auto_now } else { self.selected_index() };
+        let (Some(e), Some(i)) = (&self.engine, idx) else { return };
+        if i >= self.nodes.len() {
+            return;
+        }
+        self.checking = true;
+        let (api, key, tx, ctx) = (e.api.clone(), self.nodes[i].key(), self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let ok = api.delay(i, 4000).is_some() || {
+                std::thread::sleep(Duration::from_secs(1));
+                api.delay(i, 6000).is_some()
+            };
+            let _ = tx.send(match (ok, auto) {
+                (true, _) => Msg::HealthOk,
+                (false, true) => Msg::Lost,
+                (false, false) => Msg::Dead(key),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_auto(&mut self) {
+        self.last_auto_poll = Instant::now();
+        if let Some(e) = &self.engine {
+            let (api, tx, ctx) = (e.api.clone(), self.tx.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::AutoNow(api.auto_now()));
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    pub fn sort_by_ping(&mut self) {
+        let mut idx: Vec<usize> = (0..self.nodes.len()).collect();
+        idx.sort_by_key(|&i| {
+            self.pings
+                .get(&self.nodes[i].key())
+                .copied()
+                .flatten()
+                .map(|p| (0, p, i))
+                .unwrap_or((1, 0, i))
+        });
+        self.order = idx;
+    }
+
+    fn handle(&mut self, m: Msg) {
+        match m {
+            Msg::Sub(Ok(s)) => {
+                self.fetching = false;
+                self.sub_error = None;
+                // Some panels shuffle the list on every request: same servers in another order is
+                // not a change (otherwise the core would restart every minute, dropping connections).
+                let mut a: Vec<String> = s.nodes.iter().map(|n| n.key()).collect();
+                let mut b: Vec<String> = self.nodes.iter().map(|n| n.key()).collect();
+                a.sort_unstable();
+                b.sort_unstable();
+                let changed = a != b;
+                self.info = Some(s.info);
+                if changed {
+                    self.nodes = s.nodes;
+                    self.order = (0..self.nodes.len()).collect();
+                    self.reindex();
+                    if !self.pings.is_empty() {
+                        self.sort_by_ping();
+                    }
+                    // Hot-reload the running core with the new server list.
+                    if let Status::On { .. } = self.status {
+                        self.connect();
+                    }
+                }
+                if self.connect_after_load && !self.nodes.is_empty() {
+                    self.connect_after_load = false;
+                    self.connect();
+                }
+                if self.pings.is_empty() && !self.nodes.is_empty() && self.engine.is_none()
+                    && !matches!(self.status, Status::Connecting)
+                {
+                    self.ping_all();
+                }
+            }
+            Msg::Sub(Err(e)) => {
+                self.fetching = false;
+                self.sub_error = Some(e);
+                self.connect_after_load = false;
+            }
+            Msg::Connected(Ok(e), mode) => {
+                self.service = service::state();
+                if !matches!(self.status, Status::Connecting) {
+                    return; // cancelled meanwhile; dropping `e` stops it
+                }
+                self.traffic_stop = Arc::new(AtomicBool::new(false));
+                e.api.traffic(self.up.clone(), self.down.clone(), self.traffic_stop.clone());
+                self.engine = Some(e);
+                self.status = Status::On { since: Instant::now(), mode };
+                self.notice = None;
+                self.poll_auto();
+                self.check_current();
+                // Fresh real delays through the running core also feed urltest's choice.
+                if !self.pinging {
+                    self.ping_all();
+                }
+            }
+            Msg::Connected(Err(err), _) => {
+                self.service = service::state();
+                if matches!(self.status, Status::Connecting) {
+                    self.status = Status::Error(err);
+                }
+            }
+            Msg::Ping(g, i, k, d) => {
+                if g == self.ping_gen {
+                    if self.nodes.get(i).is_some_and(|n| n.key() == k) {
+                        self.ping_idx[i] = Some(d);
+                        self.rev += 1;
+                        self.pings.insert(k, d);
+                    } else {
+                        self.pings.insert(k, d);
+                        self.reindex();
+                    }
+                    self.ping_progress.0 += 1;
+                }
+            }
+            Msg::PingDone(g) => {
+                if g == self.ping_gen {
+                    self.pinging = false;
+                    self.sort_by_ping();
+                    if self.engine.is_some() {
+                        self.poll_auto();
+                    }
+                }
+            }
+            Msg::AutoNow(n) => self.auto_now = n,
+            Msg::HealthOk => self.checking = false,
+            Msg::Lost => {
+                self.checking = false;
+                if self.engine.is_some() && self.try_reconnect() {
+                    self.notice = Some(("Связь пропала — переподключаемся".into(), Instant::now()));
+                }
+            }
+            Msg::Update(r) => {
+                self.update_busy = false;
+                match r {
+                    Ok(Some(ready)) => self.apply_update(ready),
+                    Ok(None) => {}
+                    Err(e) => self.notice = Some((format!("Обновление: {e}"), Instant::now())),
+                }
+            }
+            Msg::Service(r) => {
+                self.service_busy = false;
+                self.service = service::state();
+                if let Err(e) = r {
+                    self.notice = Some((e, Instant::now()));
+                }
+            }
+            Msg::Dead(key) => {
+                self.checking = false;
+                let still = !self.settings.auto_server && self.settings.selected == key && self.engine.is_some();
+                if still {
+                    let name = self.nodes.iter().find(|n| n.key() == key).map(|n| n.name.clone()).unwrap_or_default();
+                    self.pings.insert(key, None);
+                    self.reindex();
+                    self.choose(None);
+                    self.notice = Some((format!("«{name}» не отвечает — переключились на самый быстрый сервер"), Instant::now()));
+                }
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            self.handle(m);
+        }
+        if let Some(t) = self.last_fetch {
+            if t.elapsed() >= REFRESH_EVERY {
+                self.refresh();
+            }
+        }
+        if self.settings.auto_update && !self.update_busy && self.last_update_check.is_none_or(|t| t.elapsed() >= UPDATE_EVERY) {
+            self.check_update();
+        }
+        if self.engine.is_some() && self.last_auto_poll.elapsed() > Duration::from_secs(5) {
+            self.poll_auto();
+        }
+        // Settings apply by themselves: once they stop changing for a moment, restart the core.
+        if let (Some(_), Status::On { .. }) = (&self.engine, &self.status) {
+            let k = net_key(&self.settings);
+            if k == self.applied_net {
+                self.pending_net = None;
+            } else {
+                match &self.pending_net {
+                    Some((pk, t)) if *pk == k => {
+                        if t.elapsed() > Duration::from_millis(1500) {
+                            self.pending_net = None;
+                            self.connect();
+                        } else {
+                            self.ctx.request_repaint_after(Duration::from_millis(300));
+                        }
+                    }
+                    _ => {
+                        self.pending_net = Some((k, Instant::now()));
+                        self.ctx.request_repaint_after(Duration::from_millis(300));
+                    }
+                }
+            }
+        }
+        if self.engine.is_some() && self.last_health.elapsed() > HEALTH_EVERY {
+            self.check_current();
+        }
+        if self.notice.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(12)) {
+            self.notice = None;
+        }
+        if let Some(e) = &mut self.engine {
+            if !e.is_running() {
+                // Core crashed or the service restarted: bring the tunnel back by itself.
+                if self.try_reconnect() {
+                    self.notice = Some(("Соединение оборвалось — переподключились".into(), Instant::now()));
+                } else {
+                    self.disconnect();
+                    self.status = Status::Error("Ядро несколько раз остановилось — проверьте сеть и подключитесь снова".into());
+                }
+            }
+        }
+    }
+
+    fn check_update(&mut self) {
+        self.update_busy = true;
+        self.last_update_check = Some(Instant::now());
+        // In Proxy mode go through our own proxy (GitHub may be blocked); TUN routes by itself.
+        let port = matches!(self.status, Status::On { mode: Mode::Proxy, .. }).then_some(self.settings.proxy_port);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Update(update::check(port)));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Swap to the new version right away: same window place, connection restored by itself.
+    fn apply_update(&mut self, ready: update::Ready) {
+        let mut args = vec!["--updated".to_string(), ready.version.clone()];
+        if let Some(r) = self.ctx.input(|i| i.viewport().outer_rect) {
+            args.push("--pos".into());
+            args.push(format!("{},{},{},{}", r.min.x, r.min.y, r.width(), r.height()));
+        }
+        if matches!(self.status, Status::On { .. } | Status::Connecting) {
+            args.push("--autoconnect".into());
+        }
+        // Free the proxy port / service pipe before the new process wants them.
+        drop(self.take_engine());
+        match update::apply(&ready, &args) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                self.notice = Some((format!("Не удалось обновиться: {e}"), Instant::now()));
+                if args.iter().any(|a| a == "--autoconnect") {
+                    self.connect();
+                }
+            }
+        }
+    }
+
+    /// Reconnect without user action, at most 3 times in 2 minutes. false = budget spent.
+    fn try_reconnect(&mut self) -> bool {
+        self.reconnects.retain(|t| t.elapsed() < Duration::from_secs(120));
+        if self.reconnects.len() >= 3 {
+            return false;
+        }
+        self.reconnects.push(Instant::now());
+        self.connect();
+        true
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.tick();
+        if ui.input(|i| i.viewport().close_requested()) {
+            // Synchronous on exit: the system proxy must be restored before we go.
+            drop(self.take_engine());
+        }
+        ui::draw(self, ui);
+        // Idle = no frames. Only the live timer/speed need a steady tick; animations and
+        // background messages request their own repaints.
+        let ctx = ui.ctx();
+        match self.status {
+            Status::On { .. } => ctx.request_repaint_after(Duration::from_secs(1)),
+            Status::Connecting => ctx.request_repaint_after(FRAME),
+            _ => {
+                if let Some(t) = self.last_fetch {
+                    ctx.request_repaint_after(REFRESH_EVERY.saturating_sub(t.elapsed()).max(Duration::from_millis(200)));
+                }
+            }
+        }
+    }
+}
+
+/// Cap for continuous redraws (spinners, connecting): ~60 FPS even if the driver ignores vsync.
+pub const FRAME: Duration = Duration::from_millis(16);
+
+fn main() -> eframe::Result {
+    let arg = std::env::args().nth(1).unwrap_or_default();
+    match arg.as_str() {
+        "--service" => {
+            service::run_service();
+            return Ok(());
+        }
+        "--install-service" => std::process::exit(service::do_install()),
+        "--uninstall-service" => std::process::exit(service::do_uninstall()),
+        "--sign-release" => std::process::exit(update::sign_cli()),
+        _ => {}
+    }
+    let args: Vec<String> = std::env::args().collect();
+    let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    let autoconnect = args.iter().any(|a| a == "--autoconnect");
+    let updated = after("--updated");
+    update::cleanup();
+    let pos: Option<Vec<f32>> = after("--pos").map(|p| p.split(',').filter_map(|x| x.parse().ok()).collect());
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/pulse.png")).ok();
+    let mut vp = egui::ViewportBuilder::default()
+        .with_title("Pulse")
+        .with_inner_size([980.0, 640.0])
+        .with_min_inner_size([380.0, 540.0])
+        .with_decorations(false);
+    if let Some(i) = icon {
+        vp = vp.with_icon(Arc::new(i));
+    }
+    let mut centered = true;
+    if let Some([x, y, w, h]) = pos.as_deref() {
+        vp = vp.with_position([*x, *y]).with_inner_size([*w, *h]);
+        centered = false;
+    }
+    let opts = eframe::NativeOptions { viewport: vp, centered, ..Default::default() };
+    eframe::run_native("Pulse", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, autoconnect, updated)))))
+}
+
+pub use eframe::egui;

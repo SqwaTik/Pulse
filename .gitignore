@@ -1,0 +1,7 @@
+/target/
+*.key
+*.sig
+settings.json
+/core-bin/
+/dist/
+*.log
