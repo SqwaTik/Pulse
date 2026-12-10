@@ -23,6 +23,11 @@ fn main() {
     fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("flags.rs"), s).unwrap();
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // The UI thread is the process main thread: Windows gives it 1 MB by default, which a
+        // deep egui frame (settings page) can overflow — a silent crash with no panic message.
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg-bins=/STACK:16777216");
+        }
         let ico = root.join("pulse.ico");
         if ico.exists() {
             let mut r = winresource::WindowsResource::new();

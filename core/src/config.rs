@@ -209,7 +209,7 @@ pub fn singbox_config(nodes: &[Node], o: &BuildOpts) -> Value {
     let mut sel_list = vec![AUTO_TAG.to_string()];
     sel_list.extend(tags.iter().cloned());
     outbounds.insert(0, json!({ "type": "urltest", "tag": AUTO_TAG, "outbounds": auto_tags,
-        "url": TEST_URL, "interval": "1h", "tolerance": 50, "idle_timeout": "30m",
+        "url": TEST_URL, "interval": "1h", "tolerance": 50, "idle_timeout": "1h",
         "interrupt_exist_connections": false }));
     outbounds.insert(0, json!({ "type": "selector", "tag": SELECT_TAG, "outbounds": sel_list,
         "default": default, "interrupt_exist_connections": true }));

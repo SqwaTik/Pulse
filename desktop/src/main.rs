@@ -118,6 +118,8 @@ pub struct App {
     pub notice: Option<(String, Instant)>,
     pub last_update_check: Option<Instant>,
     pub update_busy: bool,
+    /// Downloaded and verified; installed when the user clicks "Обновить".
+    pub update_ready: Option<update::Ready>,
     last_health: Instant,
     /// Recent automatic reconnects (to give up after a few instead of looping).
     reconnects: Vec<Instant>,
@@ -201,6 +203,8 @@ impl App {
             log!("gpu: {v} | {r} | {ver}");
         }
         log!("scale {:.2}", cc.egui_ctx.pixels_per_point());
+        // Diagnostics: PULSE_SCREEN=settings:<tab> opens that settings tab right away.
+        let open_tab = std::env::var("PULSE_SCREEN").ok().and_then(|v| v.strip_prefix("settings:").and_then(|t| t.parse::<usize>().ok()));
         ui::setup_style(&cc.egui_ctx);
         let settings = load_settings();
         let (tx, rx) = channel();
@@ -253,6 +257,7 @@ impl App {
             notice: updated.map(|v| (format!("Pulse обновлён до v{v}"), Instant::now())),
             last_update_check: None,
             update_busy: false,
+            update_ready: None,
             last_health: Instant::now(),
             reconnects: Vec::new(),
             checking: false,
@@ -267,6 +272,10 @@ impl App {
         };
         if !app.settings.sub_url.is_empty() {
             app.refresh();
+        }
+        if let Some(t) = open_tab {
+            app.screen = Screen::Settings;
+            ui::set_settings_tab(&cc.egui_ctx, t);
         }
         app.prefetch_rules();
         app
@@ -310,6 +319,26 @@ impl App {
         self.sub_error = None;
         self.fetching = false;
         self.refresh();
+    }
+
+    /// Forget the subscription key: back to the "add a subscription" screen.
+    pub fn remove_subscription(&mut self) {
+        log!("subscription removed");
+        self.disconnect();
+        self.status = Status::Off;
+        self.settings.sub_url.clear();
+        self.settings.selected.clear();
+        self.url_input.clear();
+        self.save();
+        self.nodes.clear();
+        self.info = None;
+        self.pings.clear();
+        self.order.clear();
+        self.reindex();
+        self.sub_error = None;
+        self.fetching = false;
+        self.last_fetch = None;
+        self.screen = Screen::Main;
     }
 
     /// Rebuild `ping_idx` from `pings` after nodes or many pings changed.
@@ -576,7 +605,8 @@ impl App {
                             _headless = Some(e);
                             a
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            log!("ping: test core failed: {}", e.lines().next().unwrap_or(""));
                             let _ = tx.send(Msg::PingDone(gen));
                             ctx.request_repaint();
                             return;
@@ -770,13 +800,13 @@ impl App {
             }
             Msg::Update(r) => {
                 match &r {
-                    Ok(Some(u)) => log!("update: v{} downloaded, applying", u.version),
+                    Ok(Some(u)) => log!("update: v{} downloaded, waiting for the button", u.version),
                     Ok(None) => log!("update: up to date"),
                     Err(e) => log!("update failed: {e}"),
                 }
                 self.update_busy = false;
                 match r {
-                    Ok(Some(ready)) => self.apply_update(ready),
+                    Ok(Some(ready)) => self.update_ready = Some(ready),
                     Ok(None) => {}
                     Err(e) => self.notice = Some((format!("Обновление: {e}"), Instant::now())),
                 }
@@ -813,7 +843,7 @@ impl App {
                 self.refresh();
             }
         }
-        if self.settings.auto_update && !self.update_busy && self.last_update_check.is_none_or(|t| t.elapsed() >= UPDATE_EVERY) {
+        if self.settings.auto_update && !self.update_busy && self.update_ready.is_none() && self.last_update_check.is_none_or(|t| t.elapsed() >= UPDATE_EVERY) {
             self.check_update();
         }
         if !self.pinging && !self.nodes.is_empty() && !matches!(self.status, Status::Connecting)
@@ -878,8 +908,10 @@ impl App {
         });
     }
 
-    /// Swap to the new version right away: same window place, connection restored by itself.
-    fn apply_update(&mut self, ready: update::Ready) {
+    /// "Обновить" clicked: swap to the downloaded version, same window place, connection restored.
+    pub fn apply_update(&mut self) {
+        let Some(ready) = self.update_ready.take() else { return };
+        log!("update: applying v{}", ready.version);
         let mut args = vec!["--updated".to_string(), ready.version.clone()];
         if let Some(r) = self.ctx.input(|i| i.viewport().outer_rect) {
             args.push("--pos".into());
@@ -891,7 +923,10 @@ impl App {
         // Free the proxy port / service pipe before the new process wants them.
         drop(self.take_engine());
         match update::apply(&ready, &args) {
-            Ok(()) => std::process::exit(0),
+            Ok(()) => {
+                log!("update: handed over to v{}, exiting", ready.version);
+                std::process::exit(0)
+            }
             Err(e) => {
                 self.notice = Some((format!("Не удалось обновиться: {e}"), Instant::now()));
                 if args.iter().any(|a| a == "--autoconnect") {
@@ -921,6 +956,7 @@ impl eframe::App for App {
         self.tick();
         let t1 = Instant::now();
         if ui.input(|i| i.viewport().close_requested()) {
+            log!("window closed");
             // Synchronous on exit: the system proxy must be restored before we go.
             drop(self.take_engine());
         }
@@ -985,7 +1021,12 @@ fn main() -> eframe::Result {
         centered = false;
     }
     let opts = eframe::NativeOptions { viewport: vp, centered, ..Default::default() };
-    eframe::run_native("Pulse", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, autoconnect, updated)))))
+    let r = eframe::run_native("Pulse", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, autoconnect, updated)))));
+    match &r {
+        Ok(()) => log!("exit"),
+        Err(e) => log!("window failed: {e}"),
+    }
+    r
 }
 
 pub use eframe::egui;

@@ -711,6 +711,18 @@ fn layer(ui: &mut Ui, rect: Rect, salt: &str, opacity: f32, dx: f32, f: impl FnO
     f(&mut child);
 }
 
+/// "Поиск · Ctrl+F": the shortcut part is dimmer and fades out once the field has focus.
+fn search_hint(focus: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let fmt = |color| egui::TextFormat { font_id: regular(13.5), color, ..Default::default() };
+    job.append("Поиск", 0.0, fmt(FAINT));
+    let dim = mix(FAINT, SURF, 0.55).gamma_multiply(1.0 - focus);
+    if dim.a() > 0 {
+        job.append("  ·  Ctrl+F", 0.0, fmt(dim));
+    }
+    job
+}
+
 fn search_id() -> Id {
     Id::unique("search-field")
 }
@@ -740,12 +752,13 @@ fn keyboard(app: &mut App, ui: &mut Ui) {
 // ---------- onboarding ----------
 
 fn onboarding(app: &mut App, ui: &mut Ui, full: Rect) {
+    // Same brand mark as the server list header, in the window's top-left corner.
+    let cy = full.top() + TITLE_H / 2.0;
+    icon(ui, "logo", Rect::from_min_size(pos2(full.left() + 18.0, cy - 11.0), vec2(22.0, 22.0)), Color32::WHITE);
+    text(ui, pos2(full.left() + 50.0, cy), Align2::LEFT_CENTER, "pulse", bold(17.0), TEXT, 100.0);
     let w = (full.width() - 48.0).min(440.0);
-    let r = Rect::from_center_size(full.center() - vec2(0.0, 20.0), vec2(w, 300.0));
+    let r = Rect::from_center_size(full.center(), vec2(w, 240.0));
     let mut ui = ui.new_child(UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)));
-    let (lr, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-    icon(&ui, "logo", Rect::from_min_size(lr.min, vec2(40.0, 40.0)), Color32::WHITE);
-    ui.add_space(20.0);
     let (tr, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
     text(&ui, tr.left_center(), Align2::LEFT_CENTER, "Добавьте подписку", bold(28.0), TEXT, w);
     ui.add_space(8.0);
@@ -847,7 +860,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, with_header: bool) {
         egui::TextEdit::singleline(&mut app.search)
             .id(search_id())
             .frame(egui::Frame::NONE)
-            .hint_text(egui::RichText::new("Поиск  ·  Ctrl+F").color(FAINT))
+            .hint_text(search_hint(f))
             .font(regular(13.5))
             .desired_width(er.width()),
     );
@@ -1288,11 +1301,28 @@ fn stat_tile(ui: &Ui, rect: Rect, icon_name: &str, label: &str, value: u64, live
     text(ui, pos2(vr.right() + 5.0, rect.bottom() - 18.0), Align2::LEFT_CENTER, unit, regular(12.0), MUTED, 60.0);
 }
 
+/// "Обновить до vX" pill left of the gear, shown once a verified update is downloaded.
+fn update_button(app: &mut App, ui: &mut Ui, right: f32, cy: f32) {
+    let Some(v) = app.update_ready.as_ref().map(|r| r.version.clone()) else { return };
+    let label = format!("Обновить до v{v}");
+    let w = 40.0 + label.chars().count() as f32 * 7.4;
+    let rect = Rect::from_min_max(pos2(right - w, cy - 15.0), pos2(right, cy + 15.0));
+    let r = ui.interact(rect, Id::unique("update-btn"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = anim(ui, "update-btn-h", r.hovered(), FAST);
+    ui.painter().rect_filled(rect, 15, mix(LIGHT, Color32::WHITE, h));
+    icon(ui, "down", Rect::from_center_size(pos2(rect.left() + 18.0, cy), vec2(14.0, 14.0)), BG);
+    text(ui, pos2(rect.left() + 32.0, cy), Align2::LEFT_CENTER, &label, semi(13.0), BG, w - 36.0);
+    if r.on_hover_text("Перезапустится в том же месте, подключение восстановится само").clicked() {
+        app.apply_update();
+    }
+}
+
 fn connection_panel(app: &mut App, ui: &mut Ui, rect: Rect) {
     let top_btn = Rect::from_center_size(pos2(rect.right() - CTRL_W - 17.0, rect.top() + TITLE_H / 2.0), vec2(34.0, 34.0));
     if gear_button(ui, "settings", top_btn).clicked() {
         app.open_settings();
     }
+    update_button(app, ui, top_btn.left() - 8.0, top_btn.center().y);
 
     let lk = look(app, ui);
     let cw = (rect.width() - 80.0).clamp(280.0, 440.0);
@@ -1403,6 +1433,7 @@ fn compact_panel(app: &mut App, ui: &mut Ui) {
     if gear_button(ui, "settings-n", sb).clicked() {
         app.open_settings();
     }
+    update_button(app, ui, sb.left() - 8.0, sb.center().y);
     let lk = look(app, ui);
     let cw = w - pad * 2.0;
     let (r, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
@@ -1539,7 +1570,7 @@ fn settings_panel(app: &mut App, ui: &mut Ui, wide: bool) {
     text(ui, pos2(b.right() + 8.0, hr.center().y), Align2::LEFT_CENTER, "Настройки", font, TEXT, 300.0);
 
     // Tab bar stays put; only the page below scrolls.
-    let tab_id = Id::unique("settings-tab");
+    let tab_id = settings_tab_id();
     let tab = ui.data(|d| d.get_temp::<usize>(tab_id)).unwrap_or(0);
     let cw = (rect.width() - pad * 2.0).min(520.0);
     let (bar, _) = ui.allocate_exact_size(vec2(rect.width(), 46.0), Sense::hover());
@@ -1581,6 +1612,14 @@ fn settings_panel(app: &mut App, ui: &mut Ui, wide: bool) {
             });
         });
     });
+}
+
+fn settings_tab_id() -> Id {
+    Id::unique("settings-tab")
+}
+
+pub fn set_settings_tab(ctx: &egui::Context, tab: usize) {
+    ctx.data_mut(|d| d.insert_temp(settings_tab_id(), tab.min(SETTINGS_TABS.len() - 1)));
 }
 
 const SETTINGS_TABS: [&str; 4] = ["Общие", "Маршруты", "Сеть", "Подписка"];
@@ -1651,7 +1690,7 @@ fn settings_general(app: &mut App, ui: &mut Ui) {
     let mut lan = app.settings.bypass_lan;
     let c2 = toggle_row(ui, "lan", "Локальная сеть напрямую", "Роутер, принтеры и LAN мимо VPN", &mut lan);
     let mut au = app.settings.auto_update;
-    if toggle_row(ui, "autoupd", "Автообновление", "Новые версии ставятся сами, без потери подключения", &mut au) {
+    if toggle_row(ui, "autoupd", "Проверять обновления", "Новая версия скачивается сама, ставится кнопкой «Обновить» сверху", &mut au) {
         app.settings.auto_update = au;
         app.save();
         app.last_update_check = None;
@@ -1678,7 +1717,7 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
     let entered = url_field(app, ui);
     let changed_url = app.url_input.trim() != app.settings.sub_url && looks_like_sub(&app.url_input);
     ui.add_space(8.0);
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
     let status = if app.fetching {
         "Обновляется…".to_string()
     } else if let Some(e) = &app.sub_error {
@@ -1689,7 +1728,12 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
         String::new()
     };
     let col = if app.sub_error.is_some() { RED } else { FAINT };
-    text(ui, r.left_center(), Align2::LEFT_CENTER, &status, regular(12.0), col, r.width());
+    text(ui, r.left_center(), Align2::LEFT_CENTER, &status, regular(12.0), col, r.width() - 150.0);
+    let dr = Rect::from_min_size(pos2(r.right() - 140.0, r.center().y - 15.0), vec2(140.0, 30.0));
+    if small_button(ui, "del-sub", dr, "Удалить подписку").on_hover_text("Отключиться и ввести другой ключ").clicked() {
+        app.remove_subscription();
+        return;
+    }
     let show = anim(ui, "save-url", changed_url, MED);
     if show > 0.01 {
         ui.add_space(10.0 * show);

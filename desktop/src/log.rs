@@ -28,6 +28,17 @@ pub fn init() {
     std::panic::set_hook(Box::new(|info| {
         write(&format!("PANIC {info}"));
     }));
+    // Native crashes (access violation, stack overflow, driver faults) skip the panic hook.
+    unsafe { windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(on_crash)) };
+}
+
+unsafe extern "system" fn on_crash(info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    let (code, addr) = unsafe {
+        let r = (*info).ExceptionRecord;
+        if r.is_null() { (0, 0) } else { ((*r).ExceptionCode as u32, (*r).ExceptionAddress as usize) }
+    };
+    write(&format!("CRASH exception 0x{code:08X} at 0x{addr:X}"));
+    0 // EXCEPTION_CONTINUE_SEARCH: let Windows report it as usual
 }
 
 fn stamp() -> String {
