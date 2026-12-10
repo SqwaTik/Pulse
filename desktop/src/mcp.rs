@@ -1,0 +1,334 @@
+//! `pulse --mcp`: a Model Context Protocol server on stdin/stdout, so Claude Code, Codex and other
+//! agents can read logs, change settings and check configs. See docs/AI.md.
+//!
+//! Secrets never leave through here: subscription links are hidden, server addresses and keys
+//! in configs are masked, URLs in logs are cut.
+
+use crate::engine;
+use pulse_core::{Routing, Settings};
+use serde_json::{json, Map, Value};
+use std::io::{BufRead, Write};
+
+const INSTRUCTIONS: &str = "Pulse — VPN-клиент (sing-box + Xray) для Windows. Через эти инструменты можно смотреть \
+состояние и логи, менять настройки (окно Pulse подхватит их за ~2 секунды и само переподключится), \
+смотреть список серверов и проверять конфиг ядра. Ссылки подписок и ключи серверов скрыты намеренно — не пытайся их получить.";
+
+pub fn run() {
+    crate::log::init();
+    log!("mcp: started");
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+            send(&mut out, json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}));
+            continue;
+        };
+        let id = req.get("id").cloned();
+        let method = req["method"].as_str().unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or(json!({}));
+        let result = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "pulse", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": INSTRUCTIONS,
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/call" => {
+                let name = params["name"].as_str().unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                log!("mcp: {name}");
+                let (text, err) = match call(name, &args) {
+                    Ok(t) => (t, false),
+                    Err(e) => (e, true),
+                };
+                Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": err }))
+            }
+            m if m.starts_with("notifications/") => continue,
+            _ => Err(json!({"code": -32601, "message": format!("unknown method {method}")})),
+        };
+        let Some(id) = id else { continue };
+        let msg = match result {
+            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+            Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": e}),
+        };
+        send(&mut out, msg);
+    }
+    log!("mcp: stdin closed");
+}
+
+fn send(out: &mut std::io::Stdout, v: Value) {
+    let _ = writeln!(out, "{v}");
+    let _ = out.flush();
+}
+
+fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
+    json!({ "name": name, "description": desc,
+        "inputSchema": { "type": "object", "properties": props, "required": required } })
+}
+
+fn tools() -> Vec<Value> {
+    vec![
+        tool("status", "Версия, режим, служба Pulse, число подписок/серверов, последние ошибки из лога.", json!({}), &[]),
+        tool(
+            "logs",
+            "Хвост лога. source: app (окно), service (служба, нужен доступ), core (sing-box). URL вырезаны.",
+            json!({ "source": { "type": "string", "enum": ["app", "service", "core"] },
+                    "lines": { "type": "integer", "minimum": 1, "maximum": 2000 },
+                    "grep": { "type": "string", "description": "оставить строки, содержащие текст" } }),
+            &[],
+        ),
+        tool("get_settings", "Все настройки (settings.json). Ссылки подписок скрыты.", json!({}), &[]),
+        tool(
+            "set_settings",
+            "Изменить настройки: changes = объект с полями из get_settings. Окно применит их само. \
+             Поля подписок (sub_url, extra_subs) менять нельзя.",
+            json!({ "changes": { "type": "object" } }),
+            &["changes"],
+        ),
+        tool(
+            "list_servers",
+            "Серверы из подписок: индекс, подписка, имя, страна, протокол, LTE (обход белых списков), избранное. Без адресов.",
+            json!({ "filter": { "type": "string", "description": "подстрока имени/страны/протокола" } }),
+            &[],
+        ),
+        tool(
+            "check_config",
+            "Собрать конфиг sing-box из текущих настроек и проверить его ядром (sing-box check). \
+             show=true вернёт сам конфиг с замаскированными адресами и ключами.",
+            json!({ "mode": { "type": "string", "enum": ["tun", "proxy"] }, "show": { "type": "boolean" } }),
+            &[],
+        ),
+        tool("export_routing", "Маршруты (приложения, RU напрямую, реклама, LAN, DNS) ссылкой pulse://routing/…", json!({}), &[]),
+        tool(
+            "import_routing",
+            "Применить маршруты из ссылки pulse://routing/… или JSON.",
+            json!({ "link": { "type": "string" } }),
+            &["link"],
+        ),
+    ]
+}
+
+fn call(name: &str, a: &Value) -> Result<String, String> {
+    match name {
+        "status" => status(),
+        "logs" => logs(a["source"].as_str().unwrap_or("app"), a["lines"].as_u64().unwrap_or(200) as usize, a["grep"].as_str()),
+        "get_settings" => Ok(pretty(&public_settings(&crate::load_settings()))),
+        "set_settings" => set_settings(&a["changes"]),
+        "list_servers" => list_servers(a["filter"].as_str()),
+        "check_config" => check_config(a["mode"].as_str() == Some("tun"), a["show"].as_bool().unwrap_or(false)),
+        "export_routing" => Ok(Routing::of(&crate::load_settings()).export()),
+        "import_routing" => {
+            let r = Routing::import(a["link"].as_str().unwrap_or(""))?;
+            let mut s = crate::load_settings();
+            r.apply(&mut s);
+            write_settings(&s)?;
+            Ok("Маршруты применены".into())
+        }
+        _ => Err(format!("нет инструмента {name}")),
+    }
+}
+
+fn pretty(v: &Value) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_default()
+}
+
+fn public_settings(s: &Settings) -> Value {
+    let mut v = serde_json::to_value(s).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        let n = s.extra_subs.len() + usize::from(!s.sub_url.is_empty());
+        o.insert("sub_url".into(), json!(if s.sub_url.is_empty() { "" } else { "<скрыто>" }));
+        o.insert("extra_subs".into(), json!(format!("<скрыто: {} шт.>", s.extra_subs.len())));
+        o.insert("subscriptions".into(), json!(n));
+    }
+    v
+}
+
+fn write_settings(s: &Settings) -> Result<(), String> {
+    let b = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
+    std::fs::write(crate::settings_path(), b).map_err(|e| e.to_string())
+}
+
+fn set_settings(changes: &Value) -> Result<String, String> {
+    let ch = changes.as_object().ok_or("changes должен быть объектом")?;
+    let s = crate::load_settings();
+    let mut v = serde_json::to_value(&s).map_err(|e| e.to_string())?;
+    let obj: &mut Map<String, Value> = v.as_object_mut().ok_or("bad settings")?;
+    let mut done = vec![];
+    for (k, val) in ch {
+        if matches!(k.as_str(), "sub_url" | "extra_subs" | "subscriptions") {
+            return Err(format!("{k}: подписки меняются только в окне Pulse"));
+        }
+        if !obj.contains_key(k) {
+            return Err(format!("нет настройки {k}"));
+        }
+        obj.insert(k.clone(), val.clone());
+        done.push(k.clone());
+    }
+    let mut new: Settings = serde_json::from_value(v).map_err(|e| format!("неверное значение: {e}"))?;
+    new.sanitize();
+    write_settings(&new)?;
+    log!("mcp: settings changed: {}", done.join(", "));
+    Ok(format!("Изменено: {}. Окно Pulse применит за ~2 с.", done.join(", ")))
+}
+
+/// Cut anything URL-like (subscription links can show up in error texts).
+fn scrub(s: &str) -> String {
+    s.split_inclusive(char::is_whitespace)
+        .map(|w| if w.contains("://") { "<url> " } else { w })
+        .collect()
+}
+
+fn logs(source: &str, n: usize, grep: Option<&str>) -> Result<String, String> {
+    let dd = engine::data_dir();
+    let path = match source {
+        "service" => engine::core_dir().parent().map(|p| p.join("data").join("pulse-service.log")).unwrap_or_default(),
+        "core" => dd.join("sing-box-main.log"),
+        _ => crate::log::file(),
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let lines: Vec<&str> = text.lines().filter(|l| grep.is_none_or(|g| l.contains(g))).collect();
+    let tail = &lines[lines.len().saturating_sub(n.clamp(1, 2000))..];
+    Ok(scrub(&tail.join("\n")))
+}
+
+fn status() -> Result<String, String> {
+    let s = crate::load_settings();
+    let running = engine::processes().iter().filter(|(p, _)| p.eq_ignore_ascii_case("pulse.exe")).count();
+    let errors: Vec<String> = logs("app", 400, None)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("failed") || l.contains("error") || l.contains("Ошибка") || l.contains("Мешает"))
+        .map(str::to_string)
+        .collect();
+    let recent = &errors[errors.len().saturating_sub(8)..];
+    Ok(pretty(&json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "window_running": running > 1, // this process is one of them
+        "service": format!("{:?}", crate::service::state()),
+        "admin": engine::is_admin(),
+        "mode": format!("{:?}", s.mode),
+        "auto_server": s.auto_server,
+        "subscriptions": s.extra_subs.len() + usize::from(!s.sub_url.is_empty()),
+        "data_dir": engine::data_dir(),
+        "recent_errors": recent,
+    })))
+}
+
+fn fetch_all(s: &Settings) -> Vec<(usize, Result<pulse_core::Subscription, String>)> {
+    let hwid = engine::hwid();
+    let urls: Vec<String> = std::iter::once(s.sub_url.clone()).chain(s.extra_subs.iter().cloned()).filter(|u| !u.is_empty()).collect();
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = urls.iter().map(|u| sc.spawn(|| pulse_core::fetch(u, &hwid))).collect();
+        hs.into_iter().enumerate().map(|(k, h)| (k, h.join().unwrap_or_else(|_| Err("сбой".into())))).collect()
+    })
+}
+
+fn list_servers(filter: Option<&str>) -> Result<String, String> {
+    let s = crate::load_settings();
+    if s.sub_url.is_empty() {
+        return Err("Подписка не добавлена".into());
+    }
+    let q = filter.unwrap_or("").to_lowercase();
+    let mut out = vec![];
+    let mut i = 0;
+    for (k, r) in fetch_all(&s) {
+        match r {
+            Ok(sub) => {
+                let title = if sub.info.title.is_empty() { format!("Подписка {}", k + 1) } else { sub.info.title.clone() };
+                for n in sub.nodes {
+                    let hay = format!("{} {} {}", n.name, n.country, n.proto).to_lowercase();
+                    if q.is_empty() || hay.contains(&q) {
+                        out.push(json!({ "index": i, "subscription": title, "name": n.name, "country": n.country,
+                            "proto": n.proto, "lte": crate::ui::is_lte(&n.name), "favorite": s.favorites.contains(&n.key()) }));
+                    }
+                    i += 1;
+                }
+            }
+            Err(e) => out.push(json!({ "subscription": k + 1, "error": scrub(&e) })),
+        }
+    }
+    Ok(pretty(&json!(out)))
+}
+
+/// Mask addresses and credentials anywhere in a core config.
+fn mask(v: &mut Value) {
+    const SECRET: [&str; 12] = [
+        "server", "uuid", "password", "private_key", "public_key", "short_id", "pre_shared_key",
+        "auth_str", "address", "id", "username", "obfs_password",
+    ];
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o.iter_mut() {
+                if SECRET.contains(&k.as_str()) && (x.is_string() || x.is_array()) {
+                    *x = json!("***");
+                } else {
+                    mask(x);
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(mask),
+        _ => {}
+    }
+}
+
+fn check_config(tun: bool, show: bool) -> Result<String, String> {
+    let s = crate::load_settings();
+    let nodes: Vec<pulse_core::Node> = fetch_all(&s).into_iter().filter_map(|(_, r)| r.ok()).flat_map(|x| x.nodes).collect();
+    if nodes.is_empty() {
+        return Err("Нет серверов (подписка не загрузилась)".into());
+    }
+    let mut net = pulse_core::NetOpts::from(&s);
+    net.rules_dir = Some(engine::rules_dir().to_string_lossy().into_owned());
+    let opts = pulse_core::BuildOpts {
+        platform: pulse_core::Platform::Desktop,
+        tun,
+        mixed_port: Some(s.proxy_port),
+        system_proxy: !tun,
+        selected: nodes.iter().position(|n| n.key() == s.selected).unwrap_or(0),
+        auto: s.auto_server,
+        bypass_lan: s.bypass_lan,
+        api_port: 9090,
+        api_secret: "check".into(),
+        xray_base_port: 20800,
+        direct_processes: vec!["xray.exe".into(), "sing-box.exe".into()],
+        prefer: vec![],
+        net,
+    };
+    let mut cfg = pulse_core::singbox_config(&nodes, &opts);
+    let sb = engine::core_dir().join("sing-box.exe");
+    let verdict = if sb.exists() {
+        let path = std::env::temp_dir().join(format!("pulse-check-{}.json", std::process::id()));
+        std::fs::write(&path, serde_json::to_vec(&cfg).unwrap_or_default()).map_err(|e| e.to_string())?;
+        let mut cmd = std::process::Command::new(&sb);
+        cmd.args(["check", "-c"]).arg(&path).arg("-D").arg(engine::data_dir());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let o = cmd.output();
+        let _ = std::fs::remove_file(&path); // holds server credentials
+        match o {
+            Ok(o) if o.status.success() => "sing-box check: OK".to_string(),
+            Ok(o) => format!("sing-box check: ошибка\n{}", scrub(&String::from_utf8_lossy(&o.stderr))),
+            Err(e) => format!("не удалось запустить sing-box: {e}"),
+        }
+    } else {
+        format!("ядро не найдено ({}), проверка пропущена", sb.display())
+    };
+    let ob = cfg["outbounds"].as_array().map_or(0, |a| a.len());
+    let rules = cfg["route"]["rules"].as_array().map_or(0, |a| a.len());
+    let mut out = format!("{verdict}\nрежим: {}, outbounds: {ob}, правил маршрутизации: {rules}", if tun { "TUN" } else { "прокси" });
+    if show {
+        mask(&mut cfg);
+        out += "\n\n";
+        out += &pretty(&cfg);
+    }
+    Ok(out)
+}

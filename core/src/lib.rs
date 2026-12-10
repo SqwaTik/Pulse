@@ -3,7 +3,7 @@ pub mod settings;
 pub mod sub;
 
 pub use config::{singbox_config, xray_config, BuildOpts, NetOpts, Platform, DNS_PRESETS, RULE_SETS};
-pub use settings::{AppsMode, ModePref, Settings, SortMode};
+pub use settings::{AppsMode, ModePref, Routing, Settings, SortMode, ROUTING_PREFIX};
 pub use sub::{fetch, Node, Outbound, SubInfo, Subscription};
 
 /// Stable per-device id sent as `x-hwid` (used by panels for device limits).

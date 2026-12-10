@@ -97,9 +97,19 @@ fn get(a: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// Look for a newer release and download + verify it. `Ok(None)` = up to date.
+/// A newer release seen on GitHub (nothing downloaded yet).
+#[derive(Clone, Debug)]
+pub struct Latest {
+    pub version: String,
+    /// Release notes (changelog), plain text / light markdown.
+    pub notes: String,
+    exe_url: String,
+    sig_url: String,
+}
+
+/// Look for a newer release. `Ok(None)` = up to date. Downloads nothing.
 /// `proxy_port`: route through the running local proxy (Proxy mode), else direct.
-pub fn check(proxy_port: Option<u16>) -> Result<Option<Ready>, String> {
+pub fn check(proxy_port: Option<u16>) -> Result<Option<Latest>, String> {
     let a = agent(proxy_port);
     let api = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let rel: serde_json::Value = serde_json::from_slice(&get(&a, &api, 1 << 20)?).map_err(|e| e.to_string())?;
@@ -111,17 +121,45 @@ pub fn check(proxy_port: Option<u16>) -> Result<Option<Ready>, String> {
     let (Some(exe_url), Some(sig_url)) = (asset("pulse.exe"), asset("pulse.exe.sig")) else {
         return Ok(None); // release without an updater build
     };
-    let sig = String::from_utf8(get(&a, &sig_url, 4096)?).map_err(|e| e.to_string())?;
-    let exe = get(&a, &exe_url, 128 << 20)?;
+    Ok(Some(Latest {
+        version: format!("{}.{}.{}", v.0, v.1, v.2),
+        notes: rel["body"].as_str().unwrap_or("").replace("\r\n", "\n").trim().to_string(),
+        exe_url,
+        sig_url,
+    }))
+}
+
+/// Download + verify `l`. `progress` gets 0..=1000 (per mille) as bytes arrive.
+pub fn download(l: &Latest, proxy_port: Option<u16>, progress: &std::sync::atomic::AtomicU32) -> Result<Ready, String> {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    let a = agent(proxy_port);
+    let sig = String::from_utf8(get(&a, &l.sig_url, 4096)?).map_err(|e| e.to_string())?;
+    let r = a.get(&l.exe_url).call().map_err(|e| e.to_string())?;
+    let total: u64 = r.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut rd = r.into_reader().take(128 << 20);
+    let mut exe = Vec::with_capacity(total as usize);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = rd.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        exe.extend_from_slice(&buf[..n]);
+        if total > 0 {
+            progress.store(((exe.len() as u64 * 1000) / total).min(1000) as u32, Ordering::Relaxed);
+        }
+    }
     match verify(&exe, &sig) {
-        Some(sv) if sv == v => {}
-        _ => return Err("подпись обновления не совпала — обновление пропущено".into()),
+        Some(sv) if parse(&l.version) == Some(sv) => {}
+        _ => return Err("подпись обновления не совпала — файл не установлен".into()),
     }
     let dir = crate::engine::data_dir().join("update");
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!("pulse-{}.{}.{}.exe", v.0, v.1, v.2));
+    let path = dir.join(format!("pulse-{}.exe", l.version));
     std::fs::write(&path, &exe).map_err(|e| e.to_string())?;
-    Ok(Some(Ready { version: format!("{}.{}.{}", v.0, v.1, v.2), exe: path, sig }))
+    progress.store(1000, Ordering::Relaxed);
+    Ok(Ready { version: l.version.clone(), exe: path, sig })
 }
 
 /// Swap the running exe for `r` and start it with `args`. The caller exits right after.

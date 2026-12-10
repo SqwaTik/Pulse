@@ -6,6 +6,8 @@ mod engine;
 mod service;
 mod ui;
 mod update;
+mod mcp;
+mod uninstall;
 
 use engine::{Engine, Mode, Run};
 use pulse_core::{ModePref, NetOpts, Node, Settings, SubInfo, Subscription};
@@ -21,7 +23,8 @@ include!(concat!(env!("OUT_DIR"), "/flags.rs"));
 const REFRESH_EVERY: Duration = Duration::from_secs(60);
 
 pub enum Msg {
-    Sub(Result<Subscription, String>),
+    /// All subscriptions fetched, in settings order (`sub_url` first).
+    Subs(Vec<Result<Subscription, String>>),
     Connected(Result<Engine, String>, Mode),
     Ping(u64, usize, String, Option<u32>),
     PingDone(u64),
@@ -34,7 +37,9 @@ pub enum Msg {
     /// Service install/remove finished.
     Service(Result<(), String>),
     /// Background update check finished.
-    Update(Result<Option<update::Ready>, String>),
+    Update(Result<Option<update::Latest>, String>),
+    /// The update the user asked for finished downloading (or failed).
+    UpdateDownloaded(Result<update::Ready, String>),
 }
 
 /// Full latency check of all servers: at start and then this often (it's hundreds of probes).
@@ -60,6 +65,24 @@ pub enum Status {
     Error(String),
 }
 
+/// Where the self-update is. Nothing downloads until the user asks for it.
+pub enum Upd {
+    None,
+    Available(update::Latest),
+    Downloading(update::Latest, Arc<std::sync::atomic::AtomicU32>),
+    Ready(update::Latest, update::Ready),
+    Failed(update::Latest, String),
+}
+
+impl Upd {
+    pub fn latest(&self) -> Option<&update::Latest> {
+        match self {
+            Upd::None => None,
+            Upd::Available(l) | Upd::Downloading(l, _) | Upd::Ready(l, _) | Upd::Failed(l, _) => Some(l),
+        }
+    }
+}
+
 pub struct App {
     pub frames: log::Frames,
     pub connect_started: Option<Instant>,
@@ -69,6 +92,18 @@ pub struct App {
     pub screen: Screen,
     pub info: Option<SubInfo>,
     pub nodes: Vec<Node>,
+    /// Subscription index (0 = `sub_url`, k = `extra_subs[k-1]`) of every node.
+    pub src: Vec<usize>,
+    /// Header info and last error of every subscription.
+    pub sub_infos: Vec<Option<SubInfo>>,
+    pub sub_errors: Vec<Option<String>>,
+    /// Last settings save made from the settings screen ("Изменения применены").
+    pub saved_at: std::cell::Cell<Option<Instant>>,
+    /// mtime of settings.json as we last wrote/read it; a different one = edited outside (AI/CLI).
+    settings_mtime: std::cell::Cell<Option<std::time::SystemTime>>,
+    last_settings_check: Instant,
+    /// Text field for adding one more subscription.
+    pub add_sub_input: String,
     pub sub_error: Option<String>,
     pub fetching: bool,
     pub last_fetch: Option<Instant>,
@@ -119,7 +154,9 @@ pub struct App {
     pub last_update_check: Option<Instant>,
     pub update_busy: bool,
     /// Downloaded and verified; installed when the user clicks "Обновить".
-    pub update_ready: Option<update::Ready>,
+    pub upd: Upd,
+    /// The update popup (changelog / progress / error) is open.
+    pub upd_open: bool,
     last_health: Instant,
     /// Recent automatic reconnects (to give up after a few instead of looping).
     reconnects: Vec<Instant>,
@@ -133,6 +170,10 @@ pub struct App {
 
 fn settings_path() -> std::path::PathBuf {
     engine::data_dir().join("settings.json")
+}
+
+fn settings_mtime() -> Option<std::time::SystemTime> {
+    std::fs::metadata(settings_path()).and_then(|m| m.modified()).ok()
 }
 
 /// Rule sets the current settings need.
@@ -225,6 +266,13 @@ impl App {
             screen: Screen::Main,
             info: None,
             nodes: vec![],
+            src: vec![],
+            sub_infos: vec![],
+            sub_errors: vec![],
+            saved_at: std::cell::Cell::new(None),
+            settings_mtime: std::cell::Cell::new(settings_mtime()),
+            last_settings_check: Instant::now(),
+            add_sub_input: String::new(),
             sub_error: None,
             fetching: false,
             last_fetch: None,
@@ -257,7 +305,8 @@ impl App {
             notice: updated.map(|v| (format!("Pulse обновлён до v{v}"), Instant::now())),
             last_update_check: None,
             update_busy: false,
-            update_ready: None,
+            upd: Upd::None,
+            upd_open: false,
             last_health: Instant::now(),
             reconnects: Vec::new(),
             checking: false,
@@ -285,6 +334,105 @@ impl App {
         if let Ok(b) = serde_json::to_vec_pretty(&self.settings) {
             let _ = std::fs::write(settings_path(), b);
         }
+        self.settings_mtime.set(settings_mtime());
+        if self.screen == Screen::Settings {
+            self.saved_at.set(Some(Instant::now()));
+            self.ctx.request_repaint_after(Duration::from_millis(1000));
+        }
+    }
+
+    /// settings.json changed on disk (AI agent via `pulse --mcp`, or by hand): take it over.
+    fn watch_settings(&mut self) {
+        if self.last_settings_check.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_settings_check = Instant::now();
+        let m = settings_mtime();
+        if m.is_none() || m == self.settings_mtime.get() {
+            return;
+        }
+        self.settings_mtime.set(m);
+        let new = load_settings();
+        let subs_changed = new.sub_url != self.settings.sub_url || new.extra_subs != self.settings.extra_subs;
+        log!("settings.json changed outside the app — reloaded");
+        self.settings = new;
+        self.notice = Some(("Настройки изменены извне — применяем".into(), Instant::now()));
+        if subs_changed && !self.settings.sub_url.is_empty() {
+            self.fetching = false;
+            self.refresh();
+        }
+    }
+
+    /// All subscription links, `sub_url` first.
+    pub fn sub_urls(&self) -> Vec<String> {
+        std::iter::once(self.settings.sub_url.clone()).chain(self.settings.extra_subs.iter().cloned()).filter(|u| !u.is_empty()).collect()
+    }
+
+    /// Display name of subscription `k` (provider title; the link itself is never shown).
+    pub fn sub_name(&self, k: usize) -> String {
+        self.sub_infos
+            .get(k)
+            .and_then(|i| i.as_ref())
+            .map(|i| i.title.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| format!("Подписка {}", k + 1))
+    }
+
+    pub fn add_subscription(&mut self, url: String) -> Result<(), String> {
+        let url = url.trim().to_string();
+        if !looks_like_sub(&url) {
+            return Err("Нужна ссылка https://…".into());
+        }
+        if self.sub_urls().contains(&url) {
+            return Err("Эта подписка уже добавлена".into());
+        }
+        log!("subscription added (#{})", self.settings.extra_subs.len() + 2);
+        self.settings.extra_subs.push(url);
+        self.save();
+        self.fetching = false;
+        self.refresh();
+        Ok(())
+    }
+
+    /// Remove subscription `k`; the next one becomes the main one when the first goes.
+    pub fn remove_subscription_at(&mut self, k: usize) {
+        if k == 0 && self.settings.extra_subs.is_empty() {
+            return self.remove_subscription();
+        }
+        log!("subscription #{} removed", k + 1);
+        if k == 0 {
+            self.settings.sub_url = self.settings.extra_subs.remove(0);
+            self.url_input = self.settings.sub_url.clone();
+        } else if k - 1 < self.settings.extra_subs.len() {
+            self.settings.extra_subs.remove(k - 1);
+        }
+        self.settings.folded_subs.clear();
+        // Drop that subscription's servers now; the rest shift down one index.
+        let keep: Vec<usize> = (0..self.nodes.len()).filter(|&i| self.src.get(i) != Some(&k)).collect();
+        self.nodes = keep.iter().map(|&i| self.nodes[i].clone()).collect();
+        self.src = keep.iter().map(|&i| { let s = self.src[i]; if s > k { s - 1 } else { s } }).collect();
+        if k < self.sub_infos.len() { self.sub_infos.remove(k); }
+        if k < self.sub_errors.len() { self.sub_errors.remove(k); }
+        self.info = self.sub_infos.first().cloned().flatten();
+        self.order = (0..self.nodes.len()).collect();
+        self.reindex();
+        self.save();
+        if self.engine.is_some() {
+            self.connect();
+        }
+        self.fetching = false;
+        self.refresh();
+    }
+
+    pub fn toggle_favorite(&mut self, i: usize) {
+        let Some(key) = self.nodes.get(i).map(|n| n.key()) else { return };
+        if let Some(p) = self.settings.favorites.iter().position(|k| *k == key) {
+            self.settings.favorites.remove(p);
+        } else {
+            self.settings.favorites.push(key);
+        }
+        self.rev += 1;
+        self.save();
     }
 
     /// Fetch the subscription in the background.
@@ -294,24 +442,33 @@ impl App {
         }
         self.fetching = true;
         self.last_fetch = Some(Instant::now());
-        let (url, hwid, tx, ctx) =
-            (self.settings.sub_url.clone(), self.hwid.clone(), self.tx.clone(), self.ctx.clone());
+        let (urls, hwid, tx, ctx) = (self.sub_urls(), self.hwid.clone(), self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let r = pulse_core::fetch(&url, &hwid);
-            match &r {
-                Ok(s) => log!("subscription: {} servers in {} ms", s.nodes.len(), t0.elapsed().as_millis()),
-                Err(e) => log!("subscription failed after {} ms: {e}", t0.elapsed().as_millis()),
+            // All links at once; results keep the settings order.
+            let rs: Vec<Result<Subscription, String>> = std::thread::scope(|sc| {
+                let hs: Vec<_> = urls.iter().map(|u| sc.spawn(|| pulse_core::fetch(u, &hwid))).collect();
+                hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("сбой загрузки".into()))).collect()
+            });
+            for (k, r) in rs.iter().enumerate() {
+                match r {
+                    Ok(s) => log!("subscription #{}: {} servers in {} ms", k + 1, s.nodes.len(), t0.elapsed().as_millis()),
+                    Err(e) => log!("subscription #{} failed after {} ms: {e}", k + 1, t0.elapsed().as_millis()),
+                }
             }
-            let _ = tx.send(Msg::Sub(r));
+            let _ = tx.send(Msg::Subs(rs));
             ctx.request_repaint();
         });
     }
 
     pub fn set_subscription(&mut self, url: String) {
         self.settings.sub_url = url.trim().to_string();
+        self.settings.extra_subs.retain(|u| *u != self.settings.sub_url);
         self.save();
         self.nodes.clear();
+        self.src.clear();
+        self.sub_infos.clear();
+        self.sub_errors.clear();
         self.info = None;
         self.pings.clear();
         self.order.clear();
@@ -327,7 +484,12 @@ impl App {
         self.disconnect();
         self.status = Status::Off;
         self.settings.sub_url.clear();
+        self.settings.extra_subs.clear();
+        self.settings.folded_subs.clear();
         self.settings.selected.clear();
+        self.src.clear();
+        self.sub_infos.clear();
+        self.sub_errors.clear();
         self.url_input.clear();
         self.save();
         self.nodes.clear();
@@ -701,9 +863,40 @@ impl App {
 
     fn handle(&mut self, m: Msg) {
         match m {
-            Msg::Sub(Ok(s)) => {
+            Msg::Subs(rs) => {
                 self.fetching = false;
-                self.sub_error = None;
+                // Merge: a failed link keeps the servers it had last time.
+                let mut nodes = vec![];
+                let mut src = vec![];
+                let (mut infos, mut errs) = (vec![], vec![]);
+                for (k, r) in rs.into_iter().enumerate() {
+                    match r {
+                        Ok(s) => {
+                            src.extend(std::iter::repeat_n(k, s.nodes.len()));
+                            nodes.extend(s.nodes);
+                            infos.push(Some(s.info));
+                            errs.push(None);
+                        }
+                        Err(e) => {
+                            for (i, n) in self.nodes.iter().enumerate() {
+                                if self.src.get(i) == Some(&k) {
+                                    nodes.push(n.clone());
+                                    src.push(k);
+                                }
+                            }
+                            infos.push(self.sub_infos.get(k).cloned().flatten());
+                            errs.push(Some(e));
+                        }
+                    }
+                }
+                self.sub_error = errs.first().cloned().flatten();
+                self.sub_errors = errs;
+                self.sub_infos = infos;
+                if nodes.is_empty() {
+                    self.connect_after_load = false;
+                    return;
+                }
+                let s = Subscription { info: self.sub_infos.first().cloned().flatten().unwrap_or_default(), nodes };
                 // Some panels shuffle the list on every request: same servers in another order is
                 // not a change (otherwise the core would restart every minute, dropping connections).
                 let mut a: Vec<String> = s.nodes.iter().map(|n| n.key()).collect();
@@ -711,8 +904,9 @@ impl App {
                 a.sort_unstable();
                 b.sort_unstable();
                 let changed = a != b;
-                self.info = Some(s.info);
-                if changed {
+                self.info = self.sub_infos.first().cloned().flatten();
+                if changed || src.len() != self.src.len() {
+                    self.src = src;
                     self.nodes = s.nodes;
                     self.order = (0..self.nodes.len()).collect();
                     self.reindex();
@@ -734,11 +928,6 @@ impl App {
                 {
                     self.ping_all();
                 }
-            }
-            Msg::Sub(Err(e)) => {
-                self.fetching = false;
-                self.sub_error = Some(e);
-                self.connect_after_load = false;
             }
             Msg::Connected(Ok(e), mode) => {
                 log!("connected {mode:?} in {} ms", self.connect_started.map_or(0, |t| t.elapsed().as_millis()));
@@ -799,16 +988,33 @@ impl App {
                 }
             }
             Msg::Update(r) => {
-                match &r {
-                    Ok(Some(u)) => log!("update: v{} downloaded, waiting for the button", u.version),
-                    Ok(None) => log!("update: up to date"),
-                    Err(e) => log!("update failed: {e}"),
-                }
                 self.update_busy = false;
                 match r {
-                    Ok(Some(ready)) => self.update_ready = Some(ready),
-                    Ok(None) => {}
-                    Err(e) => self.notice = Some((format!("Обновление: {e}"), Instant::now())),
+                    Ok(Some(l)) => {
+                        log!("update: v{} available", l.version);
+                        // Don't interrupt a download / a ready update of the same version.
+                        let same = self.upd.latest().is_some_and(|c| c.version == l.version);
+                        if !same || matches!(self.upd, Upd::Available(_)) {
+                            self.upd = Upd::Available(l);
+                        }
+                    }
+                    Ok(None) => log!("update: up to date"),
+                    // Background check: stay quiet, try again next time.
+                    Err(e) => log!("update check failed: {e}"),
+                }
+            }
+            Msg::UpdateDownloaded(r) => {
+                let Some(l) = self.upd.latest().cloned() else { return };
+                match r {
+                    Ok(ready) => {
+                        log!("update: v{} downloaded", ready.version);
+                        self.upd = Upd::Ready(l, ready);
+                    }
+                    Err(e) => {
+                        log!("update download failed: {e}");
+                        self.upd = Upd::Failed(l, e);
+                        self.upd_open = true;
+                    }
                 }
             }
             Msg::Service(r) => {
@@ -838,12 +1044,13 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             self.handle(m);
         }
+        self.watch_settings();
         if let Some(t) = self.last_fetch {
             if t.elapsed() >= REFRESH_EVERY {
                 self.refresh();
             }
         }
-        if self.settings.auto_update && !self.update_busy && self.update_ready.is_none() && self.last_update_check.is_none_or(|t| t.elapsed() >= UPDATE_EVERY) {
+        if self.settings.auto_update && !self.update_busy && matches!(self.upd, Upd::None | Upd::Available(_)) && self.last_update_check.is_none_or(|t| t.elapsed() >= UPDATE_EVERY) {
             self.check_update();
         }
         if !self.pinging && !self.nodes.is_empty() && !matches!(self.status, Status::Connecting)
@@ -908,9 +1115,25 @@ impl App {
         });
     }
 
-    /// "Обновить" clicked: swap to the downloaded version, same window place, connection restored.
+    /// "Скачать" in the update popup.
+    pub fn download_update(&mut self) {
+        let Some(l) = self.upd.latest().cloned() else { return };
+        log!("update: downloading v{}", l.version);
+        let progress = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        self.upd = Upd::Downloading(l.clone(), progress.clone());
+        let port = matches!(self.status, Status::On { mode: Mode::Proxy, .. }).then_some(self.settings.proxy_port);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let r = update::download(&l, port, &progress);
+            let _ = tx.send(Msg::UpdateDownloaded(r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// "Перезапустить" clicked: swap to the downloaded version, same window place, connection restored.
     pub fn apply_update(&mut self) {
-        let Some(ready) = self.update_ready.take() else { return };
+        let Upd::Ready(l, ready) = std::mem::replace(&mut self.upd, Upd::None) else { return };
+        self.upd = Upd::Ready(l, ready.clone());
         log!("update: applying v{}", ready.version);
         let mut args = vec!["--updated".to_string(), ready.version.clone()];
         if let Some(r) = self.ctx.input(|i| i.viewport().outer_rect) {
@@ -928,7 +1151,10 @@ impl App {
                 std::process::exit(0)
             }
             Err(e) => {
-                self.notice = Some((format!("Не удалось обновиться: {e}"), Instant::now()));
+                if let Some(l) = self.upd.latest().cloned() {
+                    self.upd = Upd::Failed(l, format!("Не удалось установить: {e}"));
+                    self.upd_open = true;
+                }
                 if args.iter().any(|a| a == "--autoconnect") {
                     self.connect();
                 }
@@ -996,6 +1222,14 @@ fn main() -> eframe::Result {
         "--install-service" => std::process::exit(service::do_install()),
         "--uninstall-service" => std::process::exit(service::do_uninstall()),
         "--sign-release" => std::process::exit(update::sign_cli()),
+        "--uninstall" => {
+            log::init();
+            std::process::exit(uninstall::run())
+        }
+        "--mcp" => {
+            mcp::run();
+            return Ok(());
+        }
         _ => {}
     }
     log::init();

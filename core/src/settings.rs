@@ -76,6 +76,80 @@ pub struct Settings {
     // ---- latency test ----
     pub ping_timeout_ms: u32,
     pub ping_threads: u32,
+
+    // ---- more subscriptions / favorites ----
+    /// Extra subscription links after `sub_url` (same secrecy: never logged).
+    pub extra_subs: Vec<String>,
+    /// `Node::key()` of starred servers.
+    pub favorites: Vec<String>,
+    /// Subscriptions whose server list is folded in the sidebar (by position, 0 = `sub_url`).
+    pub folded_subs: Vec<usize>,
+}
+
+/// Routing part of the settings, shared as a `pulse://routing/<base64>` link or plain JSON.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Routing {
+    pub apps_mode: AppsMode,
+    pub apps: Vec<String>,
+    pub ru_direct: bool,
+    pub block_ads: bool,
+    pub bypass_lan: bool,
+    pub dns: String,
+}
+
+impl Default for Routing {
+    fn default() -> Self {
+        let s = Settings::default();
+        Routing { apps_mode: s.apps_mode, apps: s.apps, ru_direct: s.ru_direct, block_ads: s.block_ads, bypass_lan: s.bypass_lan, dns: s.dns }
+    }
+}
+
+pub const ROUTING_PREFIX: &str = "pulse://routing/";
+
+impl Routing {
+    pub fn of(s: &Settings) -> Self {
+        Routing {
+            apps_mode: s.apps_mode,
+            apps: s.apps.clone(),
+            ru_direct: s.ru_direct,
+            block_ads: s.block_ads,
+            bypass_lan: s.bypass_lan,
+            dns: s.dns.clone(),
+        }
+    }
+
+    pub fn apply(self, s: &mut Settings) {
+        s.apps_mode = self.apps_mode;
+        s.apps = self.apps;
+        s.ru_direct = self.ru_direct;
+        s.block_ads = self.block_ads;
+        s.bypass_lan = self.bypass_lan;
+        s.dns = self.dns;
+        s.sanitize();
+    }
+
+    pub fn export(&self) -> String {
+        use base64::Engine;
+        let json = serde_json::to_vec(self).unwrap_or_default();
+        format!("{ROUTING_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
+    }
+
+    /// Accepts our link, its base64 part, or the JSON itself.
+    pub fn import(s: &str) -> Result<Self, String> {
+        use base64::Engine;
+        let t = s.trim();
+        let t = t.strip_prefix(ROUTING_PREFIX).unwrap_or(t);
+        let bytes = if t.starts_with('{') {
+            t.as_bytes().to_vec()
+        } else {
+            let e = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            e.decode(t.trim_end_matches('='))
+                .or_else(|_| base64::engine::general_purpose::STANDARD.decode(t))
+                .map_err(|_| "Это не маршруты Pulse".to_string())?
+        };
+        serde_json::from_slice(&bytes).map_err(|_| "Это не маршруты Pulse".to_string())
+    }
 }
 
 impl Default for Settings {
@@ -104,6 +178,9 @@ impl Default for Settings {
             tcp_fast_open: false,
             ping_timeout_ms: 3000,
             ping_threads: 8,
+            extra_subs: vec![],
+            favorites: vec![],
+            folded_subs: vec![],
         }
     }
 }
@@ -121,6 +198,8 @@ impl Settings {
         self.ping_timeout_ms = self.ping_timeout_ms.clamp(1000, 10000);
         self.ping_threads = self.ping_threads.clamp(1, 32);
         self.apps.retain(|a| !a.trim().is_empty());
+        self.extra_subs.retain(|u| !u.trim().is_empty() && u.trim() != self.sub_url);
+        self.extra_subs.dedup();
         if self.dns.trim().is_empty() {
             self.dns = "cloudflare".into();
         }

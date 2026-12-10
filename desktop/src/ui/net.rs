@@ -25,6 +25,50 @@ pub(super) fn routing(app: &mut App, ui: &mut Ui) {
         app.save();
         app.prefetch_rules();
     }
+    share_routing(app, ui);
+}
+
+/// Export / import of the routing setup (apps, RU direct, ads, LAN, DNS) via the clipboard,
+/// as a `pulse://routing/…` link — like Happ's routing profiles.
+fn share_routing(app: &mut App, ui: &mut Ui) {
+    ui.add_space(6.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+    let msg_id = Id::unique("routing-msg");
+    let now = ui.input(|i| i.time);
+    let msg: Option<(String, bool, f64)> = ui.data(|d| d.get_temp(msg_id));
+    let (title, hint, col) = match &msg {
+        Some((m, ok, t)) if now - t < 4.0 => {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            ("Маршруты", m.as_str(), if *ok { GREEN } else { RED })
+        }
+        _ => ("Поделиться маршрутами", "Ссылка pulse://routing/… в буфере обмена", FAINT),
+    };
+    let bw = 104.0;
+    text(ui, pos2(r.left(), r.top() + 13.0), Align2::LEFT_CENTER, title, regular(14.0), TEXT, r.width() - bw * 2.0 - 20.0);
+    text(ui, pos2(r.left(), r.top() + 32.0), Align2::LEFT_CENTER, hint, regular(12.0), col, r.width() - bw * 2.0 - 20.0);
+    let ir = Rect::from_min_size(pos2(r.right() - bw, r.center().y - 16.0), vec2(bw, 32.0));
+    let er = Rect::from_min_size(pos2(ir.left() - bw - 8.0, ir.top()), vec2(bw, 32.0));
+    let mut out = None;
+    if small_button(ui, "rt-export", er, "Экспорт").on_hover_text("Скопировать маршруты в буфер обмена").clicked() {
+        ui.ctx().copy_text(pulse_core::Routing::of(&app.settings).export());
+        out = Some(("Скопировано в буфер обмена".to_string(), true));
+    }
+    if small_button(ui, "rt-import", ir, "Импорт").on_hover_text("Вставить маршруты из буфера обмена").clicked() {
+        out = Some(match crate::clipboard_text().map(|t| pulse_core::Routing::import(&t)) {
+            Some(Ok(rt)) => {
+                rt.apply(&mut app.settings);
+                app.dns_input.clear();
+                app.save();
+                app.prefetch_rules();
+                ("Маршруты импортированы".to_string(), true)
+            }
+            Some(Err(e)) => (e, false),
+            None => ("Буфер обмена пуст".to_string(), false),
+        });
+    }
+    if let Some((m, ok)) = out {
+        ui.data_mut(|d| d.insert_temp(msg_id, (m, ok, now)));
+    }
 }
 
 pub(super) fn apps(app: &mut App, ui: &mut Ui) {

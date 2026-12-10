@@ -52,7 +52,7 @@ macro_rules! icons {
         }
     };
 }
-icons!(power, settings, refresh, search, zap, down, up, back, check, shield, globe, link, gauge, paste, close, chevron, sort, minimize, maximize, restore, x, list, az, arrow);
+icons!(power, settings, refresh, search, zap, down, up, back, check, shield, globe, link, gauge, paste, close, chevron, sort, minimize, maximize, restore, x, list, az, arrow, star, starfill, signal, plus, trash, export, import, alert);
 
 fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
@@ -462,6 +462,8 @@ pub fn country_name(code: &str) -> Option<&'static str> {
 // ---------- server groups ----------
 
 struct Group {
+    /// Unique per subscription: expansion state + animation ids.
+    key: String,
     code: String,
     name: String,
     nodes: Vec<usize>,
@@ -492,8 +494,12 @@ fn base_name(name: &str) -> String {
 /// Group key for the provider's whitelist-bypass (LTE) servers, pinned on top.
 const LTE: &str = "~lte";
 
-fn is_lte(name: &str) -> bool {
-    name.to_uppercase().contains("LTE")
+/// Whitelist-bypass servers: providers mark them in the name ("🇷🇺 LTE #3", "Обход БС",
+/// "Белые списки"). There is no protocol flag for it, so the name is all we have.
+pub(crate) fn is_lte(name: &str) -> bool {
+    let u = name.to_uppercase();
+    u.split(|c: char| !c.is_alphanumeric()).any(|w| w == "LTE" || w == "БС" || w == "WHITELIST")
+        || ["БЕЛЫЕ СПИСК", "БЕЛЫЙ СПИС", "БЕЛЫХ СПИС", "ОБХОД"].iter().any(|k| u.contains(k))
 }
 
 fn plural_servers(n: usize) -> String {
@@ -505,18 +511,27 @@ fn plural_servers(n: usize) -> String {
     format!("{n} {w}")
 }
 
-thread_local! {
-    static GROUPS: std::cell::RefCell<Option<(u64, SortMode, std::rc::Rc<Vec<Group>>)>> = const { std::cell::RefCell::new(None) };
+/// One subscription's part of the list (or the favorites on top: `sub == None`).
+struct Section {
+    sub: Option<usize>,
+    count: usize,
+    groups: Vec<Group>,
+    /// Favorites only: flat list.
+    nodes: Vec<usize>,
 }
 
-/// Cached: rebuilt only when nodes, pings or the sort mode change.
-fn groups(app: &App) -> std::rc::Rc<Vec<Group>> {
+thread_local! {
+    static GROUPS: std::cell::RefCell<Option<(u64, SortMode, std::rc::Rc<Vec<Section>>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Cached: rebuilt only when nodes, pings, favorites or the sort mode change.
+fn groups(app: &App) -> std::rc::Rc<Vec<Section>> {
     GROUPS.with(|c| {
         let mut c = c.borrow_mut();
         match &*c {
             Some((rev, s, g)) if *rev == app.rev && *s == app.settings.sort => g.clone(),
             _ => {
-                let g = std::rc::Rc::new(build_groups(app));
+                let g = std::rc::Rc::new(build_sections(app));
                 *c = Some((app.rev, app.settings.sort, g.clone()));
                 g
             }
@@ -524,11 +539,32 @@ fn groups(app: &App) -> std::rc::Rc<Vec<Group>> {
     })
 }
 
+fn build_sections(app: &App) -> Vec<Section> {
+    let mut out = vec![];
+    let favs: Vec<usize> = (0..app.nodes.len()).filter(|&i| app.settings.favorites.contains(&app.nodes[i].key())).collect();
+    if !favs.is_empty() {
+        let mut nodes = favs;
+        if app.settings.sort == SortMode::Ping {
+            nodes.sort_by_key(|&i| ping_rank(app, i));
+        }
+        out.push(Section { sub: None, count: nodes.len(), groups: vec![], nodes });
+    }
+    let subs = app.src.iter().copied().max().map_or(1, |m| m + 1);
+    for k in 0..subs {
+        let idx: Vec<usize> = (0..app.nodes.len()).filter(|&i| app.src.get(i).copied().unwrap_or(0) == k).collect();
+        if idx.is_empty() {
+            continue;
+        }
+        out.push(Section { sub: Some(k), count: idx.len(), groups: build_groups(app, k, &idx), nodes: vec![] });
+    }
+    out
+}
+
 /// Groups in subscription order (first appearance), LTE first; optionally by ping.
-fn build_groups(app: &App) -> Vec<Group> {
+fn build_groups(app: &App, sub: usize, idx: &[usize]) -> Vec<Group> {
     let mode = app.settings.sort;
     let mut map: Vec<Group> = vec![];
-    for i in 0..app.nodes.len() {
+    for &i in idx {
         let n = &app.nodes[i];
         let code = if is_lte(&n.name) { LTE.to_string() } else { n.country.clone() };
         match map.iter_mut().find(|g| g.code == code) {
@@ -541,7 +577,7 @@ fn build_groups(app: &App) -> Vec<Group> {
                 } else {
                     country_name(&code).map(str::to_string).unwrap_or_else(|| base_name(&n.name))
                 };
-                map.push(Group { code, name, nodes: vec![i], best: None });
+                map.push(Group { key: format!("{sub}/{code}"), code, name, nodes: vec![i], best: None });
             }
         }
     }
@@ -576,7 +612,9 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             ui.painter().rect_filled(Rect::from_min_size(win.min, vec2(side_w, win.height())), 0, SIDE);
             ui.painter().vline(win.left() + side_w - 0.5, win.y_range(), Stroke::new(1.0, BORDER));
         }
-        pattern(ui, if wide { Rect::from_min_max(pos2(win.left() + side_w, win.top()), win.max) } else { win }, 1.0);
+        // The pattern belongs to the connect screen; settings sit on a plain background.
+        let st0 = anim(ui, "settings-open", app.screen == Screen::Settings, MED);
+        pattern(ui, if wide { Rect::from_min_max(pos2(win.left() + side_w, win.top()), win.max) } else { win }, 1.0 - st0);
         title_drag(ui, win);
         if app.settings.sub_url.is_empty() {
             onboarding(app, ui, full);
@@ -894,6 +932,8 @@ fn sidebar(app: &mut App, ui: &mut Ui, with_header: bool) {
     let q = app.search.trim().to_lowercase();
     let mut chosen: Option<Option<usize>> = None;
     let mut toggle_group: Option<String> = None;
+    let mut toggle_section: Option<Option<usize>> = None;
+    let mut fav: Option<usize> = None;
     let sel = if app.settings.auto_server { None } else { app.selected_index() };
     egui::ScrollArea::vertical().id_salt(("list", with_header)).auto_shrink(false).show(ui, |ui| {
         let w = ui.available_width();
@@ -909,15 +949,40 @@ fn sidebar(app: &mut App, ui: &mut Ui, with_header: bool) {
                 chosen = Some(None);
             }
             ui.add_space(6.0);
-            for g in groups(app).iter() {
+            for sec in groups(app).iter() {
+            let sec_key = sec.sub.map_or("fav".to_string(), |k| format!("sub:{k}"));
+            let folded = match sec.sub {
+                Some(k) => app.settings.folded_subs.contains(&k),
+                None => app.expanded.contains("fav-folded"),
+            };
+            let title = sec.sub.map_or("Избранное".to_string(), |k| app.sub_name(k));
+            let err = sec.sub.is_some_and(|k| app.sub_errors.get(k).is_some_and(|e| e.is_some()));
+            if section_row(ui, w, &sec_key, &title, sec.count, sec.sub.is_none(), !folded, err) {
+                toggle_section = Some(sec.sub);
+            }
+            if folded {
+                ui.add_space(4.0);
+                continue;
+            }
+            if sec.sub.is_none() {
+                for &i in &sec.nodes {
+                    let label = country_name(&app.nodes[i].country).unwrap_or("");
+                    if node_row(app, ui, w, i, sel == Some(i), label, &mut fav) {
+                        chosen = Some(Some(i));
+                    }
+                }
+                ui.add_space(6.0);
+                continue;
+            }
+            for g in sec.groups.iter() {
                 if g.nodes.len() == 1 {
                     let i = g.nodes[0];
-                    if node_row(app, ui, w, i, sel == Some(i), &g.name) {
+                    if node_row(app, ui, w, i, sel == Some(i), &g.name, &mut fav) {
                         chosen = Some(Some(i));
                     }
                     continue;
                 }
-                let open = app.expanded.contains(&g.code) != (g.code == LTE);
+                let open = app.expanded.contains(&g.key) != (g.code == LTE);
                 let contains_sel = sel.is_some_and(|s| g.nodes.contains(&s));
                 // Off-screen group headers only reserve space.
                 let top = ui.cursor().top();
@@ -925,9 +990,9 @@ fn sidebar(app: &mut App, ui: &mut Ui, with_header: bool) {
                 if top > clip.bottom() || top + 52.0 < clip.top() {
                     ui.add_space(52.0 + ui.spacing().item_spacing.y);
                 } else if group_row(app, ui, w, g, open, contains_sel) {
-                    toggle_group = Some(g.code.clone());
+                    toggle_group = Some(g.key.clone());
                 }
-                let t = anim(ui, ("grp", &g.code), open, 0.22);
+                let t = anim(ui, ("grp", &g.key), open, 0.22);
                 if t > 0.001 {
                     let row_h = 40.0;
                     let full_h = row_h * g.nodes.len() as f32;
@@ -936,7 +1001,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, with_header: bool) {
                     let mut cu = ui.new_child(
                         UiBuilder::new()
                             .max_rect(Rect::from_min_size(area.min, vec2(w, full_h)))
-                            .id_salt(("grp-body", &g.code))
+                            .id_salt(("grp-body", &g.key))
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
                     cu.set_clip_rect(clip);
@@ -948,11 +1013,13 @@ fn sidebar(app: &mut App, ui: &mut Ui, with_header: bool) {
                             cu.add_space(row_h);
                             continue;
                         }
-                        if child_row(app, &mut cu, w, i, sel == Some(i)) && t > 0.9 {
+                        if child_row(app, &mut cu, w, i, sel == Some(i), &mut fav) && t > 0.9 {
                             chosen = Some(Some(i));
                         }
                     }
                 }
+            }
+            ui.add_space(6.0);
             }
         } else {
             let mut hits: Vec<usize> = (0..app.nodes.len())
@@ -983,13 +1050,33 @@ fn sidebar(app: &mut App, ui: &mut Ui, with_header: bool) {
                     continue;
                 }
                 let label = country_name(&app.nodes[i].country).unwrap_or("");
-                if node_row(app, ui, w, i, sel == Some(i), label) {
+                if node_row(app, ui, w, i, sel == Some(i), label, &mut fav) {
                     chosen = Some(Some(i));
                 }
             }
         }
         ui.add_space(12.0);
     });
+    if let Some(i) = fav {
+        app.toggle_favorite(i);
+    }
+    if let Some(sec) = toggle_section {
+        match sec {
+            Some(k) => {
+                if let Some(p) = app.settings.folded_subs.iter().position(|&x| x == k) {
+                    app.settings.folded_subs.remove(p);
+                } else {
+                    app.settings.folded_subs.push(k);
+                }
+                app.save();
+            }
+            None => {
+                if !app.expanded.remove("fav-folded") {
+                    app.expanded.insert("fav-folded".into());
+                }
+            }
+        }
+    }
     if let Some(code) = toggle_group {
         if !app.expanded.remove(&code) {
             app.expanded.insert(code);
@@ -1118,12 +1205,12 @@ fn auto_row(app: &App, ui: &mut Ui, w: f32) -> bool {
 }
 
 fn group_row(app: &App, ui: &mut Ui, w: f32, g: &Group, open: bool, contains_sel: bool) -> bool {
-    let (rect, r) = row_bg(ui, w, 52.0, ("g", g.code.clone()), false);
+    let (rect, r) = row_bg(ui, w, 52.0, ("g", g.key.clone()), false);
     let fr = Rect::from_min_size(pos2(rect.left(), rect.center().y - 10.5), vec2(28.0, 21.0));
     if g.code == LTE {
         ui.painter().rect_filled(fr, 4, SURF_HI);
         ui.painter().rect_stroke(fr, 4, Stroke::new(1.0, BORDER_HI), StrokeKind::Inside);
-        icon(ui, "shield", Rect::from_center_size(fr.center(), vec2(13.0, 13.0)), TEXT);
+        icon(ui, "signal", Rect::from_center_size(fr.center(), vec2(14.0, 14.0)), GREEN);
     } else {
         flag(ui, &g.code, fr);
     }
@@ -1133,11 +1220,11 @@ fn group_row(app: &App, ui: &mut Ui, w: f32, g: &Group, open: bool, contains_sel
     if contains_sel {
         ui.painter().circle_filled(pos2(nr.right() + 10.0, nr.center().y), 3.0, TEXT);
     }
-    let t = anim(ui, ("grp-ch", &g.code), open, 0.22);
+    let t = anim(ui, ("grp-ch", &g.key), open, 0.22);
     chevron(ui, Rect::from_center_size(pos2(rect.right() - 8.0, rect.center().y), vec2(16.0, 16.0)), t, mix(FAINT, MUTED, t));
     let right = pos2(rect.right() - 26.0, rect.center().y);
     if let Some(p) = g.best {
-        let a = anim(ui, ("gp", &g.code), true, 0.3);
+        let a = anim(ui, ("gp", &g.key), true, 0.3);
         text(ui, right, Align2::RIGHT_CENTER, &format!("{p} ms"), semi(12.5), ping_color(p).gamma_multiply(a), 70.0);
     } else if g.nodes.iter().all(|&i| ping_of(app, i) == Some(None)) {
         text(ui, right, Align2::RIGHT_CENTER, "нет ответа", regular(12.0), FAINT, 80.0);
@@ -1145,12 +1232,33 @@ fn group_row(app: &App, ui: &mut Ui, w: f32, g: &Group, open: bool, contains_sel
     r.clicked()
 }
 
-fn node_row(app: &App, ui: &mut Ui, w: f32, i: usize, active: bool, country: &str) -> bool {
+/// Star left of the ping: always on favorites, on hover for the rest. Click = toggle.
+fn star(app: &App, ui: &mut Ui, i: usize, row: Rect, x: f32, fav: &mut Option<usize>) {
+    let on = app.nodes.get(i).is_some_and(|n| app.settings.favorites.contains(&n.key()));
+    let sr = Rect::from_center_size(pos2(x, row.center().y), vec2(26.0, 26.0));
+    let hover_row = ui.rect_contains_pointer(row.expand2(vec2(18.0, 1.0)));
+    let r = ui.interact(sr, Id::unique(("star", i, row.top() as i32)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let vis = anim(ui, ("star-v", i), on || hover_row, FAST);
+    if vis > 0.01 {
+        let tint = if on { AMBER } else if r.hovered() { TEXT } else { FAINT };
+        icon(ui, if on { "starfill" } else { "star" }, Rect::from_center_size(sr.center(), vec2(15.0, 15.0)), tint.gamma_multiply(vis));
+    }
+    let r = r.on_hover_text(if on { "Убрать из избранного" } else { "В избранное" });
+    if r.clicked() {
+        *fav = Some(i);
+    }
+}
+
+fn node_row(app: &App, ui: &mut Ui, w: f32, i: usize, active: bool, country: &str, fav: &mut Option<usize>) -> bool {
     let n = &app.nodes[i];
     let (rect, r) = row_bg(ui, w, 52.0, ("n", i), active);
-    flag(ui, &n.country, Rect::from_min_size(pos2(rect.left(), rect.center().y - 10.5), vec2(28.0, 21.0)));
+    if is_lte(&n.name) {
+        lte_badge(ui, Rect::from_min_size(pos2(rect.left(), rect.center().y - 10.5), vec2(28.0, 21.0)));
+    } else {
+        flag(ui, &n.country, Rect::from_min_size(pos2(rect.left(), rect.center().y - 10.5), vec2(28.0, 21.0)));
+    }
     let x = rect.left() + 40.0;
-    let right_pad = if active { 96.0 } else { 74.0 };
+    let right_pad = if active { 124.0 } else { 102.0 };
     let title = if country.is_empty() || n.name.contains(country) || country == n.country {
         n.name.clone()
     } else {
@@ -1160,16 +1268,50 @@ fn node_row(app: &App, ui: &mut Ui, w: f32, i: usize, active: bool, country: &st
     text(ui, pos2(x, rect.center().y + 10.0), Align2::LEFT_CENTER, &n.proto, regular(12.0), FAINT, 160.0);
     let px = rect.right() - if active { 26.0 } else { 0.0 };
     ping_text(app, ui, i, pos2(px, rect.center().y));
+    star(app, ui, i, rect, px - 70.0, fav);
     check(ui, ("n", i), active, pos2(rect.right() - 8.0, rect.center().y));
     r.clicked()
 }
 
-fn child_row(app: &App, ui: &mut Ui, w: f32, i: usize, active: bool) -> bool {
+/// LTE / whitelist-bypass mark: signal bars on a tinted chip.
+fn lte_badge(ui: &Ui, fr: Rect) {
+    ui.painter().rect_filled(fr, 4, GREEN.gamma_multiply(0.14));
+    ui.painter().rect_stroke(fr, 4, Stroke::new(1.0, GREEN.gamma_multiply(0.35)), StrokeKind::Inside);
+    icon(ui, "signal", Rect::from_center_size(fr.center(), vec2(14.0, 14.0)), GREEN);
+}
+
+/// Subscription (or favorites) header: name, server count, fold chevron.
+#[allow(clippy::too_many_arguments)]
+fn section_row(ui: &mut Ui, w: f32, key: &str, title: &str, count: usize, favs: bool, open: bool, err: bool) -> bool {
+    let (outer, r) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let rect = outer.shrink2(vec2(18.0, 0.0));
+    let h = anim(ui, ("sec-h", key), r.hovered(), FAST);
+    let ic = Rect::from_center_size(pos2(rect.left() + 7.0, rect.center().y), vec2(14.0, 14.0));
+    if favs {
+        icon(ui, "starfill", ic, AMBER);
+    } else {
+        icon(ui, "link", ic, mix(FAINT, MUTED, h));
+    }
+    let tr = text(ui, pos2(rect.left() + 24.0, rect.center().y), Align2::LEFT_CENTER, &title.to_uppercase(), semi(11.5), mix(MUTED, TEXT, h), rect.width() - 120.0);
+    let mut x = tr.right() + 8.0;
+    if err {
+        icon(ui, "alert", Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(13.0, 13.0)), RED);
+        x += 18.0;
+    }
+    text(ui, pos2(x, rect.center().y), Align2::LEFT_CENTER, &count.to_string(), regular(11.5), FAINT, 60.0);
+    let t = anim(ui, ("sec-ch", key), open, 0.22);
+    chevron(ui, Rect::from_center_size(pos2(rect.right() - 2.0, rect.center().y), vec2(14.0, 14.0)), t, mix(FAINT, MUTED, h));
+    ui.painter().hline((x + 26.0)..=(rect.right() - 18.0), rect.center().y, Stroke::new(1.0, BORDER.gamma_multiply(0.7)));
+    r.clicked()
+}
+
+fn child_row(app: &App, ui: &mut Ui, w: f32, i: usize, active: bool, fav: &mut Option<usize>) -> bool {
     let n = &app.nodes[i];
     let (rect, r) = row_bg(ui, w, 40.0, ("c", i), active);
     let x = rect.left() + 40.0;
     ui.painter().circle_filled(pos2(rect.left() + 14.0, rect.center().y), 2.0, BORDER_HI);
-    let right_pad = if active { 96.0 } else { 74.0 };
+    let right_pad = if active { 124.0 } else { 102.0 };
     let avail = rect.right() - x - right_pad;
     let nr = text(ui, pos2(x, rect.center().y), Align2::LEFT_CENTER, &n.name, regular(13.5), TEXT, (avail - 80.0).max(60.0));
     if nr.right() + 90.0 < rect.right() - right_pad {
@@ -1177,6 +1319,7 @@ fn child_row(app: &App, ui: &mut Ui, w: f32, i: usize, active: bool) -> bool {
     }
     let px = rect.right() - if active { 26.0 } else { 0.0 };
     ping_text(app, ui, i, pos2(px, rect.center().y));
+    star(app, ui, i, rect, px - 70.0, fav);
     check(ui, ("c", i), active, pos2(rect.right() - 8.0, rect.center().y));
     r.clicked()
 }
@@ -1303,17 +1446,116 @@ fn stat_tile(ui: &Ui, rect: Rect, icon_name: &str, label: &str, value: u64, live
 
 /// "Обновить до vX" pill left of the gear, shown once a verified update is downloaded.
 fn update_button(app: &mut App, ui: &mut Ui, right: f32, cy: f32) {
-    let Some(v) = app.update_ready.as_ref().map(|r| r.version.clone()) else { return };
-    let label = format!("Обновить до v{v}");
-    let w = 40.0 + label.chars().count() as f32 * 7.4;
+    let Some(l) = app.upd.latest().cloned() else { return };
+    let cur = env!("CARGO_PKG_VERSION");
+    let (label, ico, fill, ink) = match &app.upd {
+        crate::Upd::Downloading(_, p) => {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+            (format!("Загрузка {}%", p.load(std::sync::atomic::Ordering::Relaxed) / 10), "down", SURF_HI, TEXT)
+        }
+        crate::Upd::Ready(..) => ("Установить v".to_string() + &l.version, "check", LIGHT, BG),
+        crate::Upd::Failed(..) => ("Ошибка обновления".to_string(), "alert", c(0x3A1F22), RED),
+        _ => (format!("Обновление {cur} → {}", l.version), "down", LIGHT, BG),
+    };
+    let w = 40.0 + label.chars().count() as f32 * 7.2;
     let rect = Rect::from_min_max(pos2(right - w, cy - 15.0), pos2(right, cy + 15.0));
     let r = ui.interact(rect, Id::unique("update-btn"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let h = anim(ui, "update-btn-h", r.hovered(), FAST);
-    ui.painter().rect_filled(rect, 15, mix(LIGHT, Color32::WHITE, h));
-    icon(ui, "down", Rect::from_center_size(pos2(rect.left() + 18.0, cy), vec2(14.0, 14.0)), BG);
-    text(ui, pos2(rect.left() + 32.0, cy), Align2::LEFT_CENTER, &label, semi(13.0), BG, w - 36.0);
-    if r.on_hover_text("Перезапустится в том же месте, подключение восстановится само").clicked() {
-        app.apply_update();
+    let h = anim(ui, "update-btn-h", r.hovered() || app.upd_open, FAST);
+    ui.painter().rect_filled(rect, 15, mix(fill, if ink == BG { Color32::WHITE } else { SURF_HI }, h * 0.6));
+    if let crate::Upd::Downloading(_, p) = &app.upd {
+        let f = p.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+        let pr = Rect::from_min_max(rect.min, pos2(rect.left() + rect.width() * f, rect.bottom()));
+        ui.painter().rect_filled(pr, 15, GREEN.gamma_multiply(0.22));
+    }
+    icon(ui, ico, Rect::from_center_size(pos2(rect.left() + 18.0, cy), vec2(14.0, 14.0)), ink);
+    text(ui, pos2(rect.left() + 32.0, cy), Align2::LEFT_CENTER, &label, semi(13.0), ink, w - 36.0);
+    if r.clicked() {
+        app.upd_open = !app.upd_open;
+    }
+    if app.upd_open {
+        update_popup(app, ui, rect, &l, cur);
+    }
+}
+
+/// Changelog + progress + errors of the self-update, under the top pill.
+fn update_popup(app: &mut App, ui: &mut Ui, anchor: Rect, l: &crate::update::Latest, cur: &str) {
+    let w = 340.0;
+    let pos = pos2((anchor.right() - w).max(8.0), anchor.bottom() + 8.0);
+    let area = egui::Area::new(Id::unique("upd-pop")).order(egui::Order::Foreground).fixed_pos(pos);
+    let resp = area.show(ui.ctx(), |ui| {
+        egui::Frame::new()
+            .fill(c(0x1C1C21))
+            .stroke(Stroke::new(1.0, BORDER_HI))
+            .corner_radius(14)
+            .inner_margin(16)
+            .shadow(egui::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(150) })
+            .show(ui, |ui| {
+                ui.set_width(w - 32.0);
+                let (r, _) = ui.allocate_exact_size(vec2(w - 32.0, 22.0), Sense::hover());
+                text(ui, r.left_center(), Align2::LEFT_CENTER, &format!("Pulse {}", l.version), bold(16.0), TEXT, 200.0);
+                text(ui, r.right_center(), Align2::RIGHT_CENTER, &format!("сейчас {cur}"), regular(12.0), FAINT, 120.0);
+                ui.add_space(10.0);
+                let (r, _) = ui.allocate_exact_size(vec2(w - 32.0, 14.0), Sense::hover());
+                text(ui, r.left_center(), Align2::LEFT_CENTER, "ЧТО НОВОГО", semi(10.5), FAINT, 200.0);
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(200.0).id_salt("upd-notes").show(ui, |ui| {
+                    let notes = if l.notes.is_empty() { "Исправления и улучшения." } else { l.notes.as_str() };
+                    for line in notes.lines().map(str::trim).filter(|x| !x.is_empty()) {
+                        let (head, body) = match line.strip_prefix('#') {
+                            Some(h) => (true, h.trim_start_matches('#').trim().to_string()),
+                            None => (false, match line.strip_prefix("- ").or(line.strip_prefix("* ")) {
+                                Some(b) => format!("•  {b}"),
+                                None => line.to_string(),
+                            }),
+                        };
+                        let body = body.replace("**", "").replace('`', "");
+                        if head {
+                            ui.add_space(4.0);
+                            para(ui, &body, semi(13.0), TEXT, 2);
+                        } else {
+                            para(ui, &body, regular(12.5), MUTED, 6);
+                        }
+                        ui.add_space(3.0);
+                    }
+                });
+                ui.add_space(12.0);
+                match &app.upd {
+                    crate::Upd::Downloading(_, p) => {
+                        let f = p.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+                        let (r, _) = ui.allocate_exact_size(vec2(w - 32.0, 6.0), Sense::hover());
+                        ui.painter().rect_filled(r, 3, SURF_HI);
+                        ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * f, 6.0)), 3, GREEN);
+                        ui.add_space(6.0);
+                        para(ui, &format!("Скачивается… {}%  · подпись проверится перед установкой", (f * 100.0) as u32), regular(12.0), FAINT, 2);
+                    }
+                    crate::Upd::Ready(..) => {
+                        let (r, _) = ui.allocate_exact_size(vec2(w - 32.0, 38.0), Sense::hover());
+                        if plain_button(ui, "upd-apply", r, "Перезапустить и установить", true).clicked() {
+                            app.apply_update();
+                        }
+                        ui.add_space(6.0);
+                        para(ui, "Окно откроется на том же месте, VPN переподключится сам.", regular(12.0), FAINT, 2);
+                    }
+                    other => {
+                        if let crate::Upd::Failed(_, e) = other {
+                            para(ui, e, regular(12.5), RED, 4);
+                            ui.add_space(8.0);
+                        }
+                        let (r, _) = ui.allocate_exact_size(vec2(w - 32.0, 38.0), Sense::hover());
+                        let label = if matches!(other, crate::Upd::Failed(..)) { "Повторить" } else { "Скачать" };
+                        if plain_button(ui, "upd-get", r, label, true).clicked() {
+                            app.download_update();
+                        }
+                    }
+                }
+            });
+    });
+    // Click anywhere else closes it.
+    let outside = ui.input(|i| i.pointer.any_click())
+        && !resp.response.hovered()
+        && !ui.input(|i| i.pointer.interact_pos().is_some_and(|p| anchor.contains(p)));
+    if outside || ui.input(|i| i.key_pressed(Key::Escape)) {
+        app.upd_open = false;
     }
 }
 
@@ -1572,7 +1814,7 @@ fn settings_panel(app: &mut App, ui: &mut Ui, wide: bool) {
     // Tab bar stays put; only the page below scrolls.
     let tab_id = settings_tab_id();
     let tab = ui.data(|d| d.get_temp::<usize>(tab_id)).unwrap_or(0);
-    let cw = (rect.width() - pad * 2.0).min(520.0);
+    let cw = (rect.width() - pad * 2.0).min(600.0);
     let (bar, _) = ui.allocate_exact_size(vec2(rect.width(), 46.0), Sense::hover());
     let mut bar_ui = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(pos2(bar.left() + pad, bar.top() + 2.0), vec2(cw, 38.0))));
     if let Some(k) = seg(&mut bar_ui, "settings-tabs", &SETTINGS_TABS, Some(tab), 38.0) {
@@ -1614,6 +1856,32 @@ fn settings_panel(app: &mut App, ui: &mut Ui, wide: bool) {
             });
         });
     });
+    saved_toast(app, ui, rect);
+}
+
+/// "Изменения применены": a second after the last change, for two seconds.
+fn saved_toast(app: &App, ui: &mut Ui, rect: Rect) {
+    let Some(t) = app.saved_at.get() else { return };
+    let e = t.elapsed().as_secs_f32();
+    if e > 3.4 {
+        return;
+    }
+    ui.ctx().request_repaint_after(if e < 1.0 { std::time::Duration::from_secs_f32(1.0 - e) } else { crate::FRAME });
+    let a = ((e - 1.0) / 0.2).clamp(0.0, 1.0) * ((3.4 - e) / 0.3).clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let applying = app.engine.is_some() && crate::net_key(&app.settings) != app.applied_net;
+    let label = if applying { "Применяем…" } else { "Изменения применены" };
+    let w = 58.0 + label.chars().count() as f32 * 7.4;
+    let cp = pos2(rect.center().x, rect.bottom() - 40.0 + (1.0 - a) * 10.0);
+    let r = Rect::from_center_size(cp, vec2(w, 36.0));
+    let p = ui.painter();
+    p.rect_filled(r.translate(vec2(0.0, 4.0)), 18, Color32::from_black_alpha((90.0 * a) as u8));
+    p.rect_filled(r, 18, c(0x1F2A23).gamma_multiply(a));
+    p.rect_stroke(r, 18, Stroke::new(1.0, GREEN.gamma_multiply(0.45 * a)), StrokeKind::Inside);
+    icon(ui, "check", Rect::from_center_size(pos2(r.left() + 22.0, cp.y), vec2(15.0, 15.0)), GREEN.gamma_multiply(a));
+    text(ui, pos2(r.left() + 38.0, cp.y), Align2::LEFT_CENTER, label, semi(13.0), TEXT.gamma_multiply(a), w);
 }
 
 fn settings_tab_id() -> Id {
@@ -1652,7 +1920,61 @@ fn service_row(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// Three tiles on top of "Общие": connection, service, driver — the whole picture at a glance.
+fn state_tiles(app: &App, ui: &mut Ui) {
+    ui.add_space(22.0);
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(vec2(w, 74.0), Sense::hover());
+    let gap = 10.0;
+    let tw = (w - gap * 2.0) / 3.0;
+    let tun = matches!(app.status, Status::On { mode: Mode::Tun, .. });
+    let (conn, conn_sub, conn_c) = match &app.status {
+        Status::On { mode, since } => ("Подключено", format!("{} · {}", mode_label(*mode), fmt_dur(since.elapsed().as_secs())), GREEN),
+        Status::Connecting => ("Подключение…", String::new(), AMBER),
+        Status::Error(_) => ("Ошибка", "см. главный экран".into(), RED),
+        Status::Off => ("Отключено", "Enter — подключить".into(), MUTED),
+    };
+    let (svc, svc_sub, svc_c) = match app.service {
+        ServiceState::Running => ("Работает", "служба Pulse", GREEN),
+        ServiceState::Stopped => ("Ждёт", "запустится при TUN", MUTED),
+        ServiceState::NotInstalled if app.is_admin => ("Не нужна", "окно с правами админа", MUTED),
+        ServiceState::NotInstalled => ("Нет", "TUN недоступен", AMBER),
+    };
+    let (drv, drv_sub, drv_c) = if tun { ("Активен", "адаптер wintun поднят", GREEN) } else { ("Готов", "wintun в ядре", MUTED) };
+    let tiles = [
+        ("power", "Соединение", conn, conn_sub, conn_c),
+        ("shield", "Служба", svc, svc_sub.to_string(), svc_c),
+        ("signal", "Драйвер", drv, drv_sub.to_string(), drv_c),
+    ];
+    for (k, (ic, label, val, sub, col)) in tiles.into_iter().enumerate() {
+        let tr = Rect::from_min_size(pos2(r.left() + k as f32 * (tw + gap), r.top()), vec2(tw, r.height()));
+        ui.painter().rect_filled(tr, 12, SURF);
+        ui.painter().rect_stroke(tr, 12, Stroke::new(1.0, mix(BORDER, col, 0.25)), StrokeKind::Inside);
+        let x = tr.left() + 14.0;
+        icon(ui, ic, Rect::from_center_size(pos2(x + 6.0, tr.top() + 18.0), vec2(13.0, 13.0)), FAINT);
+        text(ui, pos2(x + 20.0, tr.top() + 18.0), Align2::LEFT_CENTER, label, regular(11.5), FAINT, tw - 40.0);
+        ui.painter().circle_filled(pos2(tr.right() - 16.0, tr.top() + 18.0), 3.5, col);
+        text(ui, pos2(x, tr.top() + 41.0), Align2::LEFT_CENTER, val, semi(15.0), TEXT, tw - 28.0);
+        text(ui, pos2(x, tr.top() + 59.0), Align2::LEFT_CENTER, &sub, regular(11.5), FAINT, tw - 28.0);
+    }
+    if matches!(app.status, Status::On { .. }) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+    }
+}
+
+/// The TUN driver: wintun (signed, inside the core). Pulse needs no driver of its own.
+fn driver_row(app: &App, ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+    let tun = matches!(app.status, Status::On { mode: Mode::Tun, .. });
+    let title = if tun { "Драйвер Wintun · активен" } else { "Драйвер Wintun · готов" };
+    text(ui, pos2(r.left(), r.top() + 13.0), Align2::LEFT_CENTER, title, regular(14.0), TEXT, r.width() - 40.0);
+    text(ui, pos2(r.left(), r.top() + 32.0), Align2::LEFT_CENTER, "Подписанный драйвер виртуального адаптера, ставится сам, без перезагрузки", regular(12.0), FAINT, r.width() - 40.0);
+    let col = if tun { GREEN } else { MUTED };
+    icon(ui, "check", Rect::from_center_size(pos2(r.right() - 12.0, r.center().y), vec2(16.0, 16.0)), col);
+}
+
 fn settings_general(app: &mut App, ui: &mut Ui) {
+    state_tiles(app, ui);
     section_title(ui, "РЕЖИМ ПОДКЛЮЧЕНИЯ");
     segmented(app, ui);
     ui.add_space(10.0);
@@ -1668,6 +1990,7 @@ fn settings_general(app: &mut App, ui: &mut Ui) {
     para(ui, hint, regular(12.5), MUTED, 3);
     ui.add_space(8.0);
     service_row(app, ui);
+    driver_row(app, ui);
     // Network settings re-apply by themselves (see `App::tick`); a mode switch may need a UAC
     // prompt, so that one stays an explicit click.
     let stale = app.engine.is_some() && Some(app.resolve_mode()) != app.engine.as_ref().and_then(|e| e.mode);
@@ -1692,7 +2015,7 @@ fn settings_general(app: &mut App, ui: &mut Ui) {
     let mut lan = app.settings.bypass_lan;
     let c2 = toggle_row(ui, "lan", "Локальная сеть напрямую", "Роутер, принтеры и LAN мимо VPN", &mut lan);
     let mut au = app.settings.auto_update;
-    if toggle_row(ui, "autoupd", "Проверять обновления", "Новая версия скачивается сама, ставится кнопкой «Обновить» сверху", &mut au) {
+    if toggle_row(ui, "autoupd", "Проверять обновления", "Сверху появится плашка с версией и списком изменений, скачивание по кнопке", &mut au) {
         app.settings.auto_update = au;
         app.save();
         app.last_update_check = None;
@@ -1715,45 +2038,92 @@ fn settings_general(app: &mut App, ui: &mut Ui) {
 }
 
 fn settings_account(app: &mut App, ui: &mut Ui) {
-    section_title(ui, "ПОДПИСКА");
-    let entered = url_field(app, ui);
-    let changed_url = app.url_input.trim() != app.settings.sub_url && looks_like_sub(&app.url_input);
-    ui.add_space(8.0);
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    let status = if app.fetching {
-        "Обновляется…".to_string()
-    } else if let Some(e) = &app.sub_error {
-        e.clone()
-    } else if let Some(t) = app.last_fetch {
-        format!("{} серверов · обновлено {} с назад · обновляется каждую минуту", app.nodes.len(), t.elapsed().as_secs())
-    } else {
-        String::new()
-    };
-    let col = if app.sub_error.is_some() { RED } else { FAINT };
-    text(ui, r.left_center(), Align2::LEFT_CENTER, &status, regular(12.0), col, r.width() - 150.0);
-    let dr = Rect::from_min_size(pos2(r.right() - 140.0, r.center().y - 15.0), vec2(140.0, 30.0));
-    if small_button(ui, "del-sub", dr, "Удалить подписку").on_hover_text("Отключиться и ввести другой ключ").clicked() {
-        app.remove_subscription();
+    section_title(ui, "ПОДПИСКИ");
+    let n_subs = app.sub_urls().len();
+    let mut remove = None;
+    for k in 0..n_subs {
+        let (card, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
+        ui.painter().rect_filled(card, 12, SURF);
+        ui.painter().rect_stroke(card, 12, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        let ir = Rect::from_center_size(pos2(card.left() + 26.0, card.center().y), vec2(30.0, 30.0));
+        ui.painter().rect_filled(ir, 8, SURF_HI);
+        icon(ui, "link", ir.shrink(8.0), MUTED);
+        let x = card.left() + 52.0;
+        let bw = 92.0;
+        let tw = card.width() - 52.0 - bw - 24.0;
+        let title = app.sub_name(k);
+        let tr = text(ui, pos2(x, card.center().y - 9.0), Align2::LEFT_CENTER, &title, semi(14.0), TEXT, tw);
+        if k == 0 && n_subs > 1 {
+            text(ui, pos2(tr.right() + 8.0, card.center().y - 9.0), Align2::LEFT_CENTER, "основная", regular(11.0), FAINT, 80.0);
+        }
+        let count = app.src.iter().filter(|&&s| s == k).count();
+        let err = app.sub_errors.get(k).cloned().flatten();
+        let info = app.sub_infos.get(k).cloned().flatten();
+        let (line, col) = match (&err, app.fetching && count == 0) {
+            (_, true) => ("Загружается…".to_string(), FAINT),
+            (Some(e), _) => (e.clone(), RED),
+            _ => {
+                let mut l = plural_servers(count);
+                if let Some(i) = info.as_ref().filter(|i| i.expire > 0) {
+                    l += &format!(" · до {}", fmt_date(i.expire));
+                }
+                if let Some(i) = info.as_ref().filter(|i| i.total > 0) {
+                    l += &format!(" · {} из {}", fmt_bytes(i.used), fmt_bytes(i.total));
+                }
+                (l, FAINT)
+            }
+        };
+        text(ui, pos2(x, card.center().y + 10.0), Align2::LEFT_CENTER, &line, regular(12.0), col, tw);
+        let dr = Rect::from_min_size(pos2(card.right() - bw - 12.0, card.center().y - 15.0), vec2(bw, 30.0));
+        let hint = if n_subs == 1 { "Отключиться и ввести другой ключ" } else { "Убрать эту подписку и её серверы" };
+        if small_button(ui, &format!("del-sub-{k}"), dr, "Удалить").on_hover_text(hint).clicked() {
+            remove = Some(k);
+        }
+        ui.add_space(8.0);
+    }
+    if let Some(k) = remove {
+        app.remove_subscription_at(k);
         return;
     }
-    let show = anim(ui, "save-url", changed_url, MED);
-    if show > 0.01 {
-        ui.add_space(10.0 * show);
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0 * show), Sense::hover());
-        let mut cu = ui.new_child(UiBuilder::new().max_rect(r));
-        cu.set_clip_rect(r.intersect(ui.clip_rect()));
-        cu.set_opacity(show);
-        let clicked = plain_button(&mut cu, "save-url", Rect::from_min_size(r.min, vec2(r.width(), 40.0)), "Сохранить ссылку", changed_url).clicked();
-        if (clicked || entered) && changed_url {
-            let u = app.url_input.clone();
-            let was_on = app.engine.is_some();
-            app.disconnect();
-            app.set_subscription(u);
-            if was_on {
-                app.connect_soon();
+    // One more link: servers of all subscriptions share one list, each under its own header.
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    let bw = 112.0;
+    let fr = Rect::from_min_max(r.min, pos2(r.right() - bw - 8.0, r.bottom()));
+    let lost = field(ui, "add-sub", &mut app.add_sub_input, "Ссылка на ещё одну подписку", fr);
+    let enter = lost && ui.input(|i| i.key_pressed(Key::Enter));
+    let br = Rect::from_min_size(pos2(r.right() - bw, r.top()), vec2(bw, 40.0));
+    let empty = app.add_sub_input.trim().is_empty();
+    let label = if empty { "Вставить" } else { "Добавить" };
+    let clicked = small_button(ui, "add-sub-btn", br, label).clicked();
+    let err_id = Id::unique("add-sub-err");
+    if clicked && empty {
+        if let Some(c) = crate::clipboard_text().filter(|c| looks_like_sub(c)) {
+            app.add_sub_input = c.trim().to_string();
+        }
+    } else if (clicked || enter) && !empty {
+        match app.add_subscription(app.add_sub_input.clone()) {
+            Ok(()) => {
+                app.add_sub_input.clear();
+                ui.data_mut(|d| d.remove::<String>(err_id));
+            }
+            Err(e) => {
+                ui.data_mut(|d| d.insert_temp(err_id, e));
             }
         }
     }
+    if let Some(e) = ui.data(|d| d.get_temp::<String>(err_id)) {
+        ui.add_space(6.0);
+        para(ui, &e, regular(12.0), RED, 2);
+    }
+    ui.add_space(8.0);
+    let status = if app.fetching {
+        "Обновляются…".to_string()
+    } else if let Some(t) = app.last_fetch {
+        format!("Обновлено {} с назад · проверяются каждую минуту", t.elapsed().as_secs())
+    } else {
+        String::new()
+    };
+    para(ui, &status, regular(12.0), FAINT, 1);
 
     section_title(ui, "УСТРОЙСТВО");
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());

@@ -1,9 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["core", "desktop"]
+members = ["core", "desktop", "setup"]
+default-members = ["core", "desktop"]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 license = "MIT"
 

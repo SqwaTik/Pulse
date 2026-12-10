@@ -409,7 +409,7 @@ const CONFLICTS: &[(&str, &str)] = &[
 ];
 
 /// Image name → PID for every running process (Windows `tasklist`).
-fn processes() -> Vec<(String, u32)> {
+pub(crate) fn processes() -> Vec<(String, u32)> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -654,30 +654,43 @@ mod win {
 /// they are stopped, and started again when Pulse disconnects. Needs SYSTEM/admin rights, so it
 /// works from the Pulse service or an elevated window; elsewhere it's a no-op.
 pub mod rivals {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     const SERVICES: &[&str] = &["HappService"];
     static PAUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// Bumped by every `pause`: a delayed `resume` from the previous session sees it and backs off,
+    /// so a reconnect never races a rival that is just starting up again.
+    static GEN: AtomicU64 = AtomicU64::new(0);
+    const RESUME_DELAY: Duration = Duration::from_secs(10);
 
     #[cfg(windows)]
     pub fn pause() {
         use windows_service::service::{ServiceAccess, ServiceState};
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+        GEN.fetch_add(1, Ordering::SeqCst);
         let Ok(m) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else { return };
         for &name in SERVICES {
             let Ok(s) = m.open_service(name, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS) else { continue };
-            if !s.query_status().is_ok_and(|st| st.current_state == ServiceState::Running) {
-                continue;
-            }
-            if let Err(e) = s.stop() {
-                crate::log!("rivals: can't stop {name}: {e}");
-                continue;
-            }
+            let state = || s.query_status().map(|st| st.current_state).unwrap_or(ServiceState::Stopped);
             let t0 = Instant::now();
-            while t0.elapsed() < Duration::from_secs(10)
-                && s.query_status().is_ok_and(|st| st.current_state != ServiceState::Stopped)
+            // A service that is starting can't take "stop" yet: wait for it to settle.
+            while matches!(state(), ServiceState::StartPending | ServiceState::ContinuePending)
+                && t0.elapsed() < Duration::from_secs(8)
             {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if state() == ServiceState::Stopped {
+                continue;
+            }
+            if state() != ServiceState::StopPending {
+                if let Err(e) = s.stop() {
+                    crate::log!("rivals: can't stop {name}: {e}");
+                    continue;
+                }
+            }
+            while state() != ServiceState::Stopped && t0.elapsed() < Duration::from_secs(15) {
                 std::thread::sleep(Duration::from_millis(100));
             }
             crate::log!("rivals: stopped {name} in {} ms", t0.elapsed().as_millis());
@@ -686,10 +699,30 @@ pub mod rivals {
                 p.push(name.to_string());
             }
         }
+        // happd's own processes need a moment to go away after the service reports Stopped.
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(5) && super::other_vpns().contains(&"Happ (служба)") {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    /// Give the rivals back a few seconds later, unless a new TUN session took over meanwhile.
+    #[cfg(windows)]
+    pub fn resume() {
+        if PAUSED.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return;
+        }
+        let gen = GEN.load(Ordering::SeqCst);
+        std::thread::spawn(move || {
+            std::thread::sleep(RESUME_DELAY);
+            if GEN.load(Ordering::SeqCst) == gen {
+                resume_now();
+            }
+        });
     }
 
     #[cfg(windows)]
-    pub fn resume() {
+    pub fn resume_now() {
         use windows_service::service::ServiceAccess;
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
         let names = std::mem::take(&mut *PAUSED.lock().unwrap_or_else(|e| e.into_inner()));
@@ -709,4 +742,6 @@ pub mod rivals {
     pub fn pause() {}
     #[cfg(not(windows))]
     pub fn resume() {}
+    #[cfg(not(windows))]
+    pub fn resume_now() {}
 }
