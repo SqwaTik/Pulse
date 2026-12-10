@@ -1576,9 +1576,11 @@ fn settings_panel(app: &mut App, ui: &mut Ui, wide: bool) {
     let (bar, _) = ui.allocate_exact_size(vec2(rect.width(), 46.0), Sense::hover());
     let mut bar_ui = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(pos2(bar.left() + pad, bar.top() + 2.0), vec2(cw, 38.0))));
     if let Some(k) = seg(&mut bar_ui, "settings-tabs", &SETTINGS_TABS, Some(tab), 38.0) {
+        // Read the time first: `ui.input` inside `data_mut` re-locks the context and deadlocks.
+        let now = ui.input(|i| i.time);
         ui.data_mut(|d| {
             d.insert_temp(tab_id, k);
-            d.insert_temp(tab_id.with("t"), ui.input(|i| i.time));
+            d.insert_temp(tab_id.with("t"), now);
         });
     }
     let since = ui.input(|i| i.time) - ui.data(|d| d.get_temp::<f64>(tab_id.with("t"))).unwrap_or(-10.0);
