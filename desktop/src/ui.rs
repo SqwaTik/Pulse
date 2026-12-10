@@ -770,6 +770,20 @@ fn keyboard(app: &mut App, ui: &mut Ui) {
         (i.consume_key(Modifiers::COMMAND, Key::F), i.key_pressed(Key::Enter), i.key_pressed(Key::Escape))
     });
     let typing = ui.ctx().memory(|m| m.focused().is_some());
+    // Ctrl+V outside text fields: a subscription link from the clipboard is added right away.
+    if !typing {
+        let pasted = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Paste(t) => Some(t.clone()),
+                _ => None,
+            })
+        });
+        let ctrl_v = pasted.is_none() && ui.input(|i| i.modifiers.command && i.key_pressed(Key::V));
+        if let Some(t) = pasted.or_else(|| ctrl_v.then(crate::clipboard_text).flatten()) {
+            app.screen = Screen::Main;
+            app.paste_sub(&t);
+        }
+    }
     if find {
         app.screen = Screen::Main;
         app.focus_search = true;
@@ -934,6 +948,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, with_header: bool) {
     let mut toggle_group: Option<String> = None;
     let mut toggle_section: Option<Option<usize>> = None;
     let mut fav: Option<usize> = None;
+    let mut delete_sub: Option<(usize, bool)> = None;
     let sel = if app.settings.auto_server { None } else { app.selected_index() };
     egui::ScrollArea::vertical().id_salt(("list", with_header)).auto_shrink(false).show(ui, |ui| {
         let w = ui.available_width();
@@ -957,8 +972,13 @@ fn sidebar(app: &mut App, ui: &mut Ui, with_header: bool) {
             };
             let title = sec.sub.map_or("Избранное".to_string(), |k| app.sub_name(k));
             let err = sec.sub.is_some_and(|k| app.sub_errors.get(k).is_some_and(|e| e.is_some()));
-            if section_row(ui, w, &sec_key, &title, sec.count, sec.sub.is_none(), !folded, err) {
+            let confirm = sec.sub.is_some() && app.del_confirm.is_some_and(|(k, t)| Some(k) == sec.sub && t.elapsed().as_secs() < 4);
+            let (fold, del) = section_row(ui, w, &sec_key, &title, sec.count, sec.sub.is_none(), !folded, err, confirm);
+            if fold {
                 toggle_section = Some(sec.sub);
+            }
+            if del {
+                delete_sub = sec.sub.map(|k| (k, confirm));
             }
             if folded {
                 ui.add_space(4.0);
@@ -1021,6 +1041,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, with_header: bool) {
             }
             ui.add_space(6.0);
             }
+            add_sub_row(app, ui, w);
         } else {
             let mut hits: Vec<usize> = (0..app.nodes.len())
                 .filter(|&i| {
@@ -1059,6 +1080,18 @@ fn sidebar(app: &mut App, ui: &mut Ui, with_header: bool) {
     });
     if let Some(i) = fav {
         app.toggle_favorite(i);
+    }
+    match delete_sub {
+        Some((k, true)) => {
+            app.del_confirm = None;
+            app.remove_subscription_at(k);
+            app.notice = Some(("Подписка удалена".into(), std::time::Instant::now()));
+        }
+        Some((k, false)) => {
+            app.del_confirm = Some((k, std::time::Instant::now()));
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(4));
+        }
+        None => {}
     }
     if let Some(sec) = toggle_section {
         match sec {
@@ -1282,18 +1315,24 @@ fn lte_badge(ui: &Ui, fr: Rect) {
 
 /// Subscription (or favorites) header: name, server count, fold chevron.
 #[allow(clippy::too_many_arguments)]
-fn section_row(ui: &mut Ui, w: f32, key: &str, title: &str, count: usize, favs: bool, open: bool, err: bool) -> bool {
+/// Subscription / favorites header. Returns (clicked to fold, trash clicked).
+fn section_row(ui: &mut Ui, w: f32, key: &str, title: &str, count: usize, favs: bool, open: bool, err: bool, confirm: bool) -> (bool, bool) {
     let (outer, r) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
-    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
     let rect = outer.shrink2(vec2(18.0, 0.0));
-    let h = anim(ui, ("sec-h", key), r.hovered(), FAST);
     let ic = Rect::from_center_size(pos2(rect.left() + 7.0, rect.center().y), vec2(14.0, 14.0));
+    // Trash left of the chevron: on hover, or while waiting for the confirming click.
+    let tb = Rect::from_center_size(pos2(rect.right() - 30.0, rect.center().y), vec2(26.0, 26.0));
+    let tr_resp = (!favs).then(|| ui.interact(tb, Id::unique(("sec-del", key)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand));
+    let on_trash = tr_resp.as_ref().is_some_and(|t| t.hovered());
+    let r = if on_trash { r } else { r.on_hover_cursor(egui::CursorIcon::PointingHand) };
+    let hovered = r.hovered() || on_trash;
+    let h = anim(ui, ("sec-h", key), hovered, FAST);
     if favs {
         icon(ui, "starfill", ic, AMBER);
     } else {
         icon(ui, "link", ic, mix(FAINT, MUTED, h));
     }
-    let tr = text(ui, pos2(rect.left() + 24.0, rect.center().y), Align2::LEFT_CENTER, &title.to_uppercase(), semi(11.5), mix(MUTED, TEXT, h), rect.width() - 120.0);
+    let tr = text(ui, pos2(rect.left() + 24.0, rect.center().y), Align2::LEFT_CENTER, &title.to_uppercase(), semi(11.5), mix(MUTED, TEXT, h), rect.width() - 150.0);
     let mut x = tr.right() + 8.0;
     if err {
         icon(ui, "alert", Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(13.0, 13.0)), RED);
@@ -1302,8 +1341,85 @@ fn section_row(ui: &mut Ui, w: f32, key: &str, title: &str, count: usize, favs: 
     text(ui, pos2(x, rect.center().y), Align2::LEFT_CENTER, &count.to_string(), regular(11.5), FAINT, 60.0);
     let t = anim(ui, ("sec-ch", key), open, 0.22);
     chevron(ui, Rect::from_center_size(pos2(rect.right() - 2.0, rect.center().y), vec2(14.0, 14.0)), t, mix(FAINT, MUTED, h));
-    ui.painter().hline((x + 26.0)..=(rect.right() - 18.0), rect.center().y, Stroke::new(1.0, BORDER.gamma_multiply(0.7)));
-    r.clicked()
+    let mut line_end = rect.right() - 18.0;
+    let mut del = false;
+    if let Some(tresp) = tr_resp {
+        let show = anim(ui, ("sec-del-v", key), hovered || confirm, FAST);
+        let th = anim(ui, ("sec-del-h", key), on_trash, FAST);
+        if show > 0.01 {
+            line_end = tb.left() - 6.0 - if confirm { 64.0 } else { 0.0 };
+            if confirm {
+                let lr = Rect::from_min_max(pos2(tb.left() - 66.0, tb.top()), pos2(tb.right(), tb.bottom()));
+                ui.painter().rect_filled(lr, 8, c(0x3A1F22).gamma_multiply(show));
+                text(ui, pos2(tb.left() - 58.0, tb.center().y), Align2::LEFT_CENTER, "Удалить?", semi(11.5), RED.gamma_multiply(show), 64.0);
+            } else if th > 0.0 {
+                ui.painter().rect_filled(tb, 8, SURF_HI.gamma_multiply(th));
+            }
+            icon(ui, "trash", Rect::from_center_size(tb.center(), vec2(14.0, 14.0)), mix(FAINT, RED, th.max(confirm as u8 as f32)).gamma_multiply(show));
+        }
+        let tresp = tresp.on_hover_text(if confirm { "Нажмите ещё раз, чтобы удалить" } else { "Удалить подписку" });
+        del = tresp.clicked();
+    }
+    if line_end > x + 26.0 {
+        ui.painter().hline((x + 26.0)..=line_end, rect.center().y, Stroke::new(1.0, BORDER.gamma_multiply(0.7)));
+    }
+    (r.clicked() && !del && !on_trash, del)
+}
+
+/// "+ Добавить подписку" under the list: pastes from the clipboard right away, otherwise opens a field.
+fn add_sub_row(app: &mut App, ui: &mut Ui, w: f32) {
+    let open = anim(ui, "add-sub-open", app.add_open, MED);
+    let (outer, r) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+    let rect = outer.shrink2(vec2(14.0, 2.0));
+    let h = anim(ui, "add-sub-h", r.hovered(), FAST);
+    let press = anim(ui, "add-sub-p", r.is_pointer_button_down_on(), FAST);
+    let br = rect.shrink(press * 1.5);
+    ui.painter().rect_filled(br, 10, SURF.gamma_multiply(h));
+    // Dashed-looking border: solid but faint, brighter on hover.
+    ui.painter().rect_stroke(br, 10, Stroke::new(1.0, mix(BORDER, BORDER_HI, h)), StrokeKind::Inside);
+    let cx = br.left() + 22.0;
+    let ang = open * std::f32::consts::FRAC_PI_4;
+    // Plus that turns into an x while the field is open.
+    let p = ui.painter();
+    let col = mix(MUTED, TEXT, h);
+    for k in 0..2 {
+        let a = ang + k as f32 * std::f32::consts::FRAC_PI_2;
+        let d = vec2(a.cos(), a.sin()) * 6.0;
+        p.line_segment([pos2(cx, br.center().y) - d, pos2(cx, br.center().y) + d], Stroke::new(1.6, col));
+    }
+    text(ui, pos2(cx + 18.0, br.center().y), Align2::LEFT_CENTER, "Добавить подписку", semi(13.0), col, br.width() - 140.0);
+    text(ui, pos2(br.right() - 12.0, br.center().y), Align2::RIGHT_CENTER, "Ctrl+V", regular(11.5), FAINT, 80.0);
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Ссылка из буфера добавится сразу");
+    if r.clicked() {
+        if app.add_open {
+            app.add_open = false;
+        } else {
+            match crate::clipboard_text().filter(|t| crate::looks_like_sub(t)) {
+                Some(t) => {
+                    app.paste_sub(&t);
+                }
+                None => {
+                    app.add_open = true;
+                    app.add_buf.clear();
+                    ui.ctx().memory_mut(|m| m.request_focus(Id::unique(("field", "add-sub"))));
+                }
+            }
+        }
+    }
+    if open > 0.01 {
+        let (area, _) = ui.allocate_exact_size(vec2(w, 46.0 * open), Sense::hover());
+        let mut cu = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(area.min, vec2(w, 46.0))));
+        cu.set_clip_rect(area.intersect(ui.clip_rect()));
+        cu.set_opacity(open);
+        let fr = Rect::from_min_size(pos2(area.left() + 14.0, area.top() + 4.0), vec2(w - 28.0 - 96.0, 36.0));
+        let committed = field(&mut cu, "add-sub", &mut app.add_buf, "https://…", fr);
+        let enter = committed && cu.input(|i| i.key_pressed(Key::Enter));
+        let bb = Rect::from_min_size(pos2(fr.right() + 8.0, fr.top()), vec2(88.0, 36.0));
+        if (small_button(&mut cu, "add-sub-go", bb, "Добавить").clicked() || enter) && app.paste_sub(&app.add_buf.clone()) {
+            app.add_open = false;
+            app.add_buf.clear();
+        }
+    }
 }
 
 fn child_row(app: &App, ui: &mut Ui, w: f32, i: usize, active: bool, fav: &mut Option<usize>) -> bool {
@@ -1446,6 +1562,8 @@ fn stat_tile(ui: &Ui, rect: Rect, icon_name: &str, label: &str, value: u64, live
 
 /// "Обновить до vX" pill left of the gear, shown once a verified update is downloaded.
 fn update_button(app: &mut App, ui: &mut Ui, right: f32, cy: f32) {
+    // Called every frame (also without an update) so the pill can fade/slide in when one appears.
+    let show = anim(ui, "update-show", app.upd.latest().is_some(), 0.35);
     let Some(l) = app.upd.latest().cloned() else { return };
     let cur = env!("CARGO_PKG_VERSION");
     let (label, ico, fill, ink) = match &app.upd {
@@ -1458,22 +1576,40 @@ fn update_button(app: &mut App, ui: &mut Ui, right: f32, cy: f32) {
         _ => (format!("Обновление {cur} → {}", l.version), "down", LIGHT, BG),
     };
     let w = 40.0 + label.chars().count() as f32 * 7.2;
-    let rect = Rect::from_min_max(pos2(right - w, cy - 15.0), pos2(right, cy + 15.0));
-    let r = ui.interact(rect, Id::unique("update-btn"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let ease = 1.0 - (1.0 - show).powi(3);
+    let full = Rect::from_min_max(pos2(right - w, cy - 15.0), pos2(right, cy + 15.0));
+    let r = ui.interact(full, Id::unique("update-btn"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = anim(ui, "update-btn-h", r.hovered() || app.upd_open, FAST);
-    ui.painter().rect_filled(rect, 15, mix(fill, if ink == BG { Color32::WHITE } else { SURF_HI }, h * 0.6));
-    if let crate::Upd::Downloading(_, p) = &app.upd {
-        let f = p.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
-        let pr = Rect::from_min_max(rect.min, pos2(rect.left() + rect.width() * f, rect.bottom()));
-        ui.painter().rect_filled(pr, 15, GREEN.gamma_multiply(0.22));
+    let press = anim(ui, "update-btn-p", r.is_pointer_button_down_on(), FAST);
+    let rect = full.translate(vec2((1.0 - ease) * 24.0, -h * 1.0)).shrink(press * 1.5);
+    let p = ui.painter().clone();
+    let alpha = ease;
+    // Soft breathing halo while a new version waits, so it catches the eye.
+    if matches!(app.upd, crate::Upd::Available(_)) && !app.upd_open {
+        let t = ui.input(|i| i.time) as f32;
+        let b = (t * 1.6).sin() * 0.5 + 0.5;
+        p.rect_stroke(rect.expand(1.5 + b * 2.5), 18, Stroke::new(1.5, LIGHT.gamma_multiply(0.22 * (1.0 - b) * alpha)), StrokeKind::Outside);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
     }
-    icon(ui, ico, Rect::from_center_size(pos2(rect.left() + 18.0, cy), vec2(14.0, 14.0)), ink);
-    text(ui, pos2(rect.left() + 32.0, cy), Align2::LEFT_CENTER, &label, semi(13.0), ink, w - 36.0);
+    if show < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    p.rect_filled(rect, 15, mix(fill, if ink == BG { Color32::WHITE } else { SURF_HI }, h * 0.6).gamma_multiply(alpha));
+    if let crate::Upd::Downloading(_, pr) = &app.upd {
+        let f = pr.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+        let fr = Rect::from_min_max(rect.min, pos2(rect.left() + rect.width() * f, rect.bottom()));
+        p.with_clip_rect(fr.intersect(p.clip_rect())).rect_filled(rect, 15, GREEN.gamma_multiply(0.22 * alpha));
+    }
+    // The arrow nudges down on hover: "скачать".
+    let nudge = if ico == "down" { h * 2.0 } else { 0.0 };
+    icon(ui, ico, Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y + nudge), vec2(14.0, 14.0)), ink.gamma_multiply(alpha));
+    text(ui, pos2(rect.left() + 32.0, rect.center().y), Align2::LEFT_CENTER, &label, semi(13.0), ink.gamma_multiply(alpha), w - 36.0);
+    let r = if app.upd_open { r } else { r.on_hover_text("Что нового и установка") };
     if r.clicked() {
         app.upd_open = !app.upd_open;
     }
     if app.upd_open {
-        update_popup(app, ui, rect, &l, cur);
+        update_popup(app, ui, full, &l, cur);
     }
 }
 
@@ -1754,15 +1890,6 @@ fn seg(ui: &mut Ui, id: &str, labels: &[&str], cur: Option<usize>, h: f32) -> Op
     out
 }
 
-fn segmented(app: &mut App, ui: &mut Ui) {
-    let opts = [ModePref::Auto, ModePref::Tun, ModePref::Proxy];
-    let cur = opts.iter().position(|m| *m == app.settings.mode);
-    if let Some(k) = seg(ui, "mode", &["Авто", "TUN", "Прокси"], cur, 40.0) {
-        app.settings.mode = opts[k];
-        app.save();
-    }
-}
-
 /// Small framed single-line input. Returns true when the user committed it (Enter / focus lost).
 fn field(ui: &mut Ui, id: &str, buf: &mut String, hint: &str, rect: Rect) -> bool {
     let fid = Id::unique(("field", id));
@@ -1920,92 +2047,79 @@ fn service_row(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// Three tiles on top of "Общие": connection, service, driver — the whole picture at a glance.
-fn state_tiles(app: &App, ui: &mut Ui) {
-    ui.add_space(22.0);
-    let w = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(vec2(w, 74.0), Sense::hover());
-    let gap = 10.0;
-    let tw = (w - gap * 2.0) / 3.0;
-    let tun = matches!(app.status, Status::On { mode: Mode::Tun, .. });
-    let (conn, conn_sub, conn_c) = match &app.status {
-        Status::On { mode, since } => ("Подключено", format!("{} · {}", mode_label(*mode), fmt_dur(since.elapsed().as_secs())), GREEN),
-        Status::Connecting => ("Подключение…", String::new(), AMBER),
-        Status::Error(_) => ("Ошибка", "см. главный экран".into(), RED),
-        Status::Off => ("Отключено", "Enter — подключить".into(), MUTED),
-    };
-    let (svc, svc_sub, svc_c) = match app.service {
-        ServiceState::Running => ("Работает", "служба Pulse", GREEN),
-        ServiceState::Stopped => ("Ждёт", "запустится при TUN", MUTED),
-        ServiceState::NotInstalled if app.is_admin => ("Не нужна", "окно с правами админа", MUTED),
-        ServiceState::NotInstalled => ("Нет", "TUN недоступен", AMBER),
-    };
-    let (drv, drv_sub, drv_c) = if tun { ("Активен", "адаптер wintun поднят", GREEN) } else { ("Готов", "wintun в ядре", MUTED) };
-    let tiles = [
-        ("power", "Соединение", conn, conn_sub, conn_c),
-        ("shield", "Служба", svc, svc_sub.to_string(), svc_c),
-        ("signal", "Драйвер", drv, drv_sub.to_string(), drv_c),
+/// "Способ подключения": four cards. The one carrying the live connection gets a green dot.
+fn method_cards(app: &mut App, ui: &mut Ui) {
+    let opts = [
+        (ModePref::Auto, "zap", "Авто", "Служба, если есть,", "иначе прокси"),
+        (ModePref::Service, "shield", "Служба", "TUN для всех программ,", "без прав администратора"),
+        (ModePref::Tun, "gauge", "Драйвер", "TUN прямо в окне,", "нужен администратор"),
+        (ModePref::Proxy, "globe", "Прокси", "Только системный", "прокси, без TUN"),
     ];
-    for (k, (ic, label, val, sub, col)) in tiles.into_iter().enumerate() {
-        let tr = Rect::from_min_size(pos2(r.left() + k as f32 * (tw + gap), r.top()), vec2(tw, r.height()));
-        ui.painter().rect_filled(tr, 12, SURF);
-        ui.painter().rect_stroke(tr, 12, Stroke::new(1.0, mix(BORDER, col, 0.25)), StrokeKind::Inside);
-        let x = tr.left() + 14.0;
-        icon(ui, ic, Rect::from_center_size(pos2(x + 6.0, tr.top() + 18.0), vec2(13.0, 13.0)), FAINT);
-        text(ui, pos2(x + 20.0, tr.top() + 18.0), Align2::LEFT_CENTER, label, regular(11.5), FAINT, tw - 40.0);
-        ui.painter().circle_filled(pos2(tr.right() - 16.0, tr.top() + 18.0), 3.5, col);
-        text(ui, pos2(x, tr.top() + 41.0), Align2::LEFT_CENTER, val, semi(15.0), TEXT, tw - 28.0);
-        text(ui, pos2(x, tr.top() + 59.0), Align2::LEFT_CENTER, &sub, regular(11.5), FAINT, tw - 28.0);
+    let live = match (&app.status, app.engine.as_ref()) {
+        (Status::On { mode: Mode::Proxy, .. }, _) => Some(ModePref::Proxy),
+        (Status::On { mode: Mode::Tun, .. }, Some(e)) if e.is_remote() => Some(ModePref::Service),
+        (Status::On { mode: Mode::Tun, .. }, _) => Some(ModePref::Tun),
+        _ => None,
+    };
+    let w = ui.available_width();
+    let cols = if w >= 560.0 { 4 } else { 2 };
+    let gap = 10.0;
+    let ch = 104.0;
+    let rows = 4 / cols;
+    let (r, _) = ui.allocate_exact_size(vec2(w, rows as f32 * ch + (rows - 1) as f32 * gap), Sense::hover());
+    let cw = (w - gap * (cols - 1) as f32) / cols as f32;
+    for (k, (m, ic, title, l1, l2)) in opts.into_iter().enumerate() {
+        let (col, row) = (k % cols, k / cols);
+        let base = Rect::from_min_size(pos2(r.left() + col as f32 * (cw + gap), r.top() + row as f32 * (ch + gap)), vec2(cw, ch));
+        let resp = ui.interact(base, Id::unique(("method", k)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let sel = anim(ui, ("method-s", k), app.settings.mode == m, MED);
+        let hv = anim(ui, ("method-h", k), resp.hovered(), FAST);
+        let press = anim(ui, ("method-p", k), resp.is_pointer_button_down_on(), FAST);
+        let cr = base.shrink(press * 2.0).translate(vec2(0.0, -hv * 2.0 * (1.0 - press)));
+        ui.painter().rect_filled(cr, 14, mix(mix(SURF, SURF_HI, hv), c(0x202026), sel));
+        ui.painter().rect_stroke(cr, 14, Stroke::new(1.0 + sel * 0.5, mix(mix(BORDER, BORDER_HI, hv), LIGHT, sel * 0.8)), StrokeKind::Inside);
+        let x = cr.left() + 14.0;
+        let ib = Rect::from_min_size(pos2(x, cr.top() + 14.0), vec2(30.0, 30.0));
+        ui.painter().rect_filled(ib, 9, mix(SURF_HI, LIGHT, sel));
+        icon(ui, ic, Rect::from_center_size(ib.center(), vec2(15.0, 15.0)), mix(MUTED, BG, sel));
+        if live == Some(m) {
+            let p = pos2(cr.right() - 16.0, cr.top() + 22.0);
+            let t = ui.input(|i| i.time) as f32;
+            let pulse = (t * 2.2).sin() * 0.5 + 0.5;
+            ui.painter().circle_filled(p, 4.0 + pulse * 3.0, GREEN.gamma_multiply(0.18 * (1.0 - pulse)));
+            ui.painter().circle_filled(p, 3.5, GREEN);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        text(ui, pos2(x, cr.top() + 58.0), Align2::LEFT_CENTER, title, semi(14.0), TEXT, cw - 28.0);
+        text(ui, pos2(x, cr.top() + 75.0), Align2::LEFT_CENTER, l1, regular(11.5), mix(FAINT, MUTED, sel), cw - 24.0);
+        text(ui, pos2(x, cr.top() + 89.0), Align2::LEFT_CENTER, l2, regular(11.5), mix(FAINT, MUTED, sel), cw - 24.0);
+        if resp.clicked() && app.settings.mode != m {
+            app.settings.mode = m;
+            app.save();
+            // Switch right away; "Драйвер" without admin rights restarts the window elevated.
+            if app.engine.is_some() || matches!(app.status, Status::Connecting) {
+                app.connect();
+            }
+        }
     }
-    if matches!(app.status, Status::On { .. }) {
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-    }
-}
-
-/// The TUN driver: wintun (signed, inside the core). Pulse needs no driver of its own.
-fn driver_row(app: &App, ui: &mut Ui) {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
-    let tun = matches!(app.status, Status::On { mode: Mode::Tun, .. });
-    let title = if tun { "Драйвер Wintun · активен" } else { "Драйвер Wintun · готов" };
-    text(ui, pos2(r.left(), r.top() + 13.0), Align2::LEFT_CENTER, title, regular(14.0), TEXT, r.width() - 40.0);
-    text(ui, pos2(r.left(), r.top() + 32.0), Align2::LEFT_CENTER, "Подписанный драйвер виртуального адаптера, ставится сам, без перезагрузки", regular(12.0), FAINT, r.width() - 40.0);
-    let col = if tun { GREEN } else { MUTED };
-    icon(ui, "check", Rect::from_center_size(pos2(r.right() - 12.0, r.center().y), vec2(16.0, 16.0)), col);
 }
 
 fn settings_general(app: &mut App, ui: &mut Ui) {
-    state_tiles(app, ui);
-    section_title(ui, "РЕЖИМ ПОДКЛЮЧЕНИЯ");
-    segmented(app, ui);
-    ui.add_space(10.0);
+    section_title(ui, "СПОСОБ ПОДКЛЮЧЕНИЯ");
+    method_cards(app, ui);
+    ui.add_space(12.0);
     let hint = match app.settings.mode {
-        ModePref::Auto if app.is_admin => "Сейчас TUN: весь трафик системы идёт через виртуальный адаптер.",
-        ModePref::Auto if app.service == ServiceState::Running => {
-            "Сейчас TUN через службу Pulse: весь трафик системы идёт через виртуальный адаптер."
-        }
-        ModePref::Auto => "Сейчас системный прокси. Установите службу Pulse ниже, и включится TUN для всех приложений.",
-        ModePref::Tun => "Виртуальный сетевой адаптер (wintun): через VPN идут все приложения и игры. Без прав администратора работает через службу Pulse.",
-        ModePref::Proxy => "Системный HTTP/SOCKS-прокси на 127.0.0.1. Без прав администратора, но некоторые приложения его игнорируют.",
+        ModePref::Auto if app.is_admin => "Сейчас TUN: окно запущено от администратора.",
+        ModePref::Auto if app.service == ServiceState::Running => "Сейчас TUN через службу Pulse: через VPN идут все программы и игры.",
+        ModePref::Auto => "Сейчас системный прокси. Установите службу ниже, и Авто перейдёт на TUN.",
+        ModePref::Service => "Служба Pulse держит виртуальный адаптер (wintun) от имени системы. Через VPN идут все программы и игры, окну права не нужны.",
+        ModePref::Tun if app.is_admin => "TUN прямо в этом окне: служба не нужна, окно запущено от администратора.",
+        ModePref::Tun => "При подключении окно перезапустится от администратора (один запрос Windows). Без запроса — выберите «Служба».",
+        ModePref::Proxy => "Системный HTTP/SOCKS-прокси на 127.0.0.1. Браузеры и большинство программ, но игры и часть приложений его игнорируют.",
     };
     para(ui, hint, regular(12.5), MUTED, 3);
     ui.add_space(8.0);
     service_row(app, ui);
-    driver_row(app, ui);
-    // Network settings re-apply by themselves (see `App::tick`); a mode switch may need a UAC
-    // prompt, so that one stays an explicit click.
-    let stale = app.engine.is_some() && Some(app.resolve_mode()) != app.engine.as_ref().and_then(|e| e.mode);
-    let show = anim(ui, "apply-net", stale, MED);
-    if show > 0.01 {
-        ui.add_space(10.0 * show);
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0 * show), Sense::hover());
-        let mut cu = ui.new_child(UiBuilder::new().max_rect(r));
-        cu.set_clip_rect(r.intersect(ui.clip_rect()));
-        cu.set_opacity(show);
-        let br = Rect::from_min_size(r.min, vec2(r.width(), 38.0));
-        if plain_button(&mut cu, "apply-mode", br, "Переподключить, чтобы применить", stale).clicked() {
-            app.connect();
-        }
-    }
 
     section_title(ui, "ПОВЕДЕНИЕ");
     let mut auto = app.settings.auto_server;
@@ -2020,6 +2134,7 @@ fn settings_general(app: &mut App, ui: &mut Ui) {
         app.save();
         app.last_update_check = None;
     }
+    update_check_row(app, ui);
     if auto != app.settings.auto_server {
         if auto {
             app.choose(None);
@@ -2034,6 +2149,33 @@ fn settings_general(app: &mut App, ui: &mut Ui) {
         if c2 && app.engine.is_some() {
             app.connect();
         }
+    }
+}
+
+/// "Версия X" + "Проверить" with visible progress and result.
+fn update_check_row(app: &mut App, ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+    let bw = 116.0;
+    let title = format!("Версия {}", env!("CARGO_PKG_VERSION"));
+    let hint = if app.update_busy {
+        "Проверяем…".to_string()
+    } else if let Some(l) = app.upd.latest() {
+        format!("Доступна {} — плашка сверху", l.version)
+    } else {
+        app.upd_msg.clone().unwrap_or_else(|| "Ещё не проверяли".into())
+    };
+    text(ui, pos2(r.left(), r.top() + 13.0), Align2::LEFT_CENTER, &title, regular(14.0), TEXT, r.width() - bw - 12.0);
+    text(ui, pos2(r.left(), r.top() + 32.0), Align2::LEFT_CENTER, &hint, regular(12.0), FAINT, r.width() - bw - 12.0);
+    let br = Rect::from_min_size(pos2(r.right() - bw, r.center().y - 16.0), vec2(bw, 32.0));
+    if app.update_busy {
+        spinner(ui, br.center(), 8.0, MUTED);
+        ui.ctx().request_repaint_after(crate::FRAME);
+    } else if app.upd.latest().is_some() {
+        if small_button(ui, "upd-open", br, "Открыть").clicked() {
+            app.upd_open = true;
+        }
+    } else if small_button(ui, "upd-check", br, "Проверить").clicked() {
+        app.check_update();
     }
 }
 

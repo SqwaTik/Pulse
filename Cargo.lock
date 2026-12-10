@@ -1943,7 +1943,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "pulse"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "arboard",
  "ed25519-dalek",
@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64",
  "percent-encoding",
@@ -1973,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-setup"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "eframe",
  "winresource",

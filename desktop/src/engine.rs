@@ -190,6 +190,11 @@ fn log_tail(p: &PathBuf) -> String {
 }
 
 impl Engine {
+    /// The core runs inside the Pulse service.
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
     /// `mode == None` → headless instance used only for latency tests.
     pub fn start(nodes: &[Node], run: Run) -> Result<Engine, String> {
         let mode = run.mode;

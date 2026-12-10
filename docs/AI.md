@@ -48,7 +48,7 @@ args = ["--mcp"]
 
 ## Поля настроек
 
-`mode` (`Auto`/`Tun`/`Proxy`), `auto_server`, `selected`, `bypass_lan`, `ru_direct`, `block_ads`,
+`mode` (`Auto`/`Service`/`Tun`/`Proxy`; `Tun` — драйвер прямо в окне, нужен админ), `auto_server`, `selected`, `bypass_lan`, `ru_direct`, `block_ads`,
 `apps_mode` (`All`/`Exclude`/`Only`), `apps` (имена exe), `dns`, `tun_stack`, `mtu`, `ipv6`,
 `strict_route`, `allow_lan`, `tcp_fast_open`, `proxy_port`, `favorites` и др. — полный список
 отдаёт `get_settings`.

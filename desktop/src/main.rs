@@ -157,6 +157,13 @@ pub struct App {
     pub upd: Upd,
     /// The update popup (changelog / progress / error) is open.
     pub upd_open: bool,
+    /// Result of the last update check, shown in settings ("актуальная версия", error…).
+    pub upd_msg: Option<String>,
+    /// "+ Добавить подписку" field in the server list.
+    pub add_open: bool,
+    pub add_buf: String,
+    /// Trash clicked once on subscription k; a second click within a few seconds deletes it.
+    pub del_confirm: Option<(usize, Instant)>,
     last_health: Instant,
     /// Recent automatic reconnects (to give up after a few instead of looping).
     reconnects: Vec<Instant>,
@@ -307,6 +314,10 @@ impl App {
             update_busy: false,
             upd: Upd::None,
             upd_open: false,
+            upd_msg: None,
+            add_open: false,
+            add_buf: String::new(),
+            del_confirm: None,
             last_health: Instant::now(),
             reconnects: Vec::new(),
             checking: false,
@@ -325,6 +336,12 @@ impl App {
         if let Some(t) = open_tab {
             app.screen = Screen::Settings;
             ui::set_settings_tab(&cc.egui_ctx, t);
+        }
+        // Diagnostics: PULSE_SCREEN=list shows the list controls (folded, add field, delete prompt).
+        if std::env::var("PULSE_SCREEN").is_ok_and(|v| v == "list") {
+            app.add_open = true;
+            app.settings.folded_subs = vec![0];
+            app.del_confirm = Some((0, Instant::now() + Duration::from_secs(600)));
         }
         app.prefetch_rules();
         app
@@ -392,6 +409,30 @@ impl App {
         self.fetching = false;
         self.refresh();
         Ok(())
+    }
+
+    /// A link pasted with Ctrl+V or the "+" row: the first one becomes the main subscription.
+    pub fn paste_sub(&mut self, text: &str) -> bool {
+        let url = text.trim().to_string();
+        if !looks_like_sub(&url) {
+            self.notice = Some(("В буфере нет ссылки на подписку".into(), Instant::now()));
+            return false;
+        }
+        if self.settings.sub_url.is_empty() {
+            self.set_subscription(url);
+            self.notice = Some(("Подписка добавлена".into(), Instant::now()));
+            return true;
+        }
+        match self.add_subscription(url) {
+            Ok(()) => {
+                self.notice = Some(("Подписка добавлена, загружаем серверы…".into(), Instant::now()));
+                true
+            }
+            Err(e) => {
+                self.notice = Some((e, Instant::now()));
+                false
+            }
+        }
     }
 
     /// Remove subscription `k`; the next one becomes the main one when the first goes.
@@ -533,7 +574,7 @@ impl App {
 
     pub fn resolve_mode(&self) -> Mode {
         match self.settings.mode {
-            ModePref::Tun => Mode::Tun,
+            ModePref::Tun | ModePref::Service => Mode::Tun,
             ModePref::Proxy => Mode::Proxy,
             ModePref::Auto => {
                 if self.is_admin || self.service == service::State::Running {
@@ -558,7 +599,14 @@ impl App {
         self.connect_started = Some(Instant::now());
         log!("connect: {mode:?}, {} servers, auto={}", self.nodes.len(), self.settings.auto_server);
         // Without admin rights TUN runs in the Pulse service (installed on first use, one UAC prompt).
-        let via_service = mode == Mode::Tun && !self.is_admin;
+        let via_service = match self.settings.mode {
+            ModePref::Service => true,
+            ModePref::Tun | ModePref::Proxy => false,
+            ModePref::Auto => mode == Mode::Tun && !self.is_admin,
+        };
+        if self.settings.mode == ModePref::Tun && !self.is_admin {
+            return self.relaunch_admin();
+        }
         let old = self.take_engine();
         self.status = Status::Connecting;
         self.applied_net = net_key(&self.settings);
@@ -586,6 +634,27 @@ impl App {
                 Engine::start(&nodes, run)
             };
             let _ = tx.send(Msg::Connected(r, mode));
+            ctx.request_repaint();
+        });
+    }
+
+    /// "Драйвер" picked without admin rights: restart this window elevated (one UAC prompt),
+    /// it connects by itself. Cancelled prompt = an error on the main screen.
+    fn relaunch_admin(&mut self) {
+        drop(self.take_engine());
+        self.status = Status::Connecting;
+        let mut args = String::from("--autoconnect");
+        if let Some(r) = self.ctx.input(|i| i.viewport().outer_rect) {
+            args += &format!(" --pos {},{},{},{}", r.min.x, r.min.y, r.width(), r.height());
+        }
+        log!("connect: TUN direct needs admin, relaunching elevated");
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            if service::run_elevated(&args) {
+                log!("elevated window started, exiting");
+                std::process::exit(0);
+            }
+            let _ = tx.send(Msg::Connected(Err("Запуск от администратора отменён — выберите «Служба», ей права не нужны".into()), Mode::Tun));
             ctx.request_repaint();
         });
     }
@@ -942,6 +1011,10 @@ impl App {
                 self.notice = None;
                 self.poll_auto();
                 self.check_current();
+                // The tunnel is up: GitHub is reachable now, look for an update right away.
+                if self.settings.auto_update && !self.update_busy && matches!(self.upd, Upd::None) && self.last_update_check.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
+                    self.check_update();
+                }
                 // Only if this session never pinged yet; afterwards once an hour (see `tick`).
                 if !self.pinging && self.pinged_at.is_none() {
                     self.ping_all();
@@ -998,9 +1071,16 @@ impl App {
                             self.upd = Upd::Available(l);
                         }
                     }
-                    Ok(None) => log!("update: up to date"),
-                    // Background check: stay quiet, try again next time.
-                    Err(e) => log!("update check failed: {e}"),
+                    Ok(None) => {
+                        log!("update: up to date");
+                        self.upd_msg = Some(format!("Установлена последняя версия {}", env!("CARGO_PKG_VERSION")));
+                    }
+                    // GitHub may be unreachable before the VPN is up: retry in a minute, not in 30.
+                    Err(e) => {
+                        log!("update check failed: {e}");
+                        self.upd_msg = Some("Не удалось проверить — GitHub недоступен, повторим через минуту".into());
+                        self.last_update_check = Some(Instant::now() - UPDATE_EVERY + Duration::from_secs(60));
+                    }
                 }
             }
             Msg::UpdateDownloaded(r) => {
@@ -1103,7 +1183,7 @@ impl App {
         }
     }
 
-    fn check_update(&mut self) {
+    pub fn check_update(&mut self) {
         self.update_busy = true;
         self.last_update_check = Some(Instant::now());
         // In Proxy mode go through our own proxy (GitHub may be blocked); TUN routes by itself.
