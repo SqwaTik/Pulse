@@ -431,28 +431,6 @@ pub(crate) fn processes() -> Vec<(String, u32)> {
     vec![]
 }
 
-/// User programs for the per-app picker: unique, sorted, without Windows services.
-pub fn running_apps() -> Vec<String> {
-    const SKIP: &[&str] = &[
-        "system idle process", "system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "services.exe",
-        "lsass.exe", "svchost.exe", "fontdrvhost.exe", "winlogon.exe", "dwm.exe", "memory compression",
-        "conhost.exe", "sihost.exe", "taskhostw.exe", "ctfmon.exe", "runtimebroker.exe", "dllhost.exe",
-        "searchindexer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe",
-        "textinputhost.exe", "wmiprvse.exe", "spoolsv.exe", "audiodg.exe", "smartscreen.exe", "lsaiso.exe",
-        "securityhealthservice.exe", "securityhealthsystray.exe", "msmpeng.exe", "nissrv.exe", "tasklist.exe",
-        "applicationframehost.exe", "systemsettings.exe", "useroobebroker.exe", "wudfhost.exe", "dashost.exe",
-        "secure system", "vmmem", "vmmemws", "pulse.exe", "sing-box.exe", "xray.exe", "cmd.exe", "powershell.exe",
-    ];
-    let mut v: Vec<String> = processes()
-        .into_iter()
-        .map(|(n, _)| n)
-        .filter(|n| n.to_lowercase().ends_with(".exe") && !SKIP.contains(&n.to_lowercase().as_str()))
-        .collect();
-    v.sort_by_key(|n| n.to_lowercase());
-    v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    v
-}
-
 /// Names of other running VPN clients (deduplicated).
 pub fn other_vpns() -> Vec<&'static str> {
     let procs = processes();

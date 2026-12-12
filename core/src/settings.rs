@@ -55,6 +55,8 @@ pub struct Settings {
     pub apps_mode: AppsMode,
     /// Process names (desktop, e.g. `Discord.exe`) or package names (Android).
     pub apps: Vec<String>,
+    /// Where each picked program lives (for its icon), keyed by lower-case exe name.
+    pub app_paths: std::collections::BTreeMap<String, String>,
     /// Russian sites (.ru/.рф + geoip/geosite RU) go directly.
     pub ru_direct: bool,
     /// Block ads/trackers by domain lists.
@@ -170,6 +172,7 @@ impl Default for Settings {
             sort: SortMode::Subscription,
             apps_mode: AppsMode::All,
             apps: vec![],
+            app_paths: Default::default(),
             ru_direct: false,
             block_ads: false,
             dns: "cloudflare".into(),

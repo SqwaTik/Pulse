@@ -1958,7 +1958,13 @@ fn settings_panel(app: &mut App, ui: &mut Ui, wide: bool) {
         ui.ctx().request_repaint_after(crate::FRAME);
     }
 
-    egui::ScrollArea::vertical().id_salt(("settings", wide, tab)).auto_shrink(false).show(ui, |ui| {
+    // Diagnostics: PULSE_SCROLL=<px> opens settings scrolled down (read once).
+    static SCROLL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    let mut area = egui::ScrollArea::vertical().id_salt(("settings", wide, tab)).auto_shrink(false);
+    if let Some(y) = *SCROLL.get_or_init(|| std::env::var("PULSE_SCROLL").ok().and_then(|v| v.parse().ok())) {
+        area = area.vertical_scroll_offset(y);
+    }
+    area.show(ui, |ui| {
         ui.set_opacity(fade);
         ui.add_space((1.0 - fade) * 10.0);
         ui.horizontal(|ui| {

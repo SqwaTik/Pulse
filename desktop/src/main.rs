@@ -8,6 +8,7 @@ mod ui;
 mod update;
 mod mcp;
 mod uninstall;
+mod appicons;
 
 use engine::{Engine, Mode, Run};
 use pulse_core::{ModePref, NetOpts, Node, Settings, SubInfo, Subscription};
@@ -144,7 +145,13 @@ pub struct App {
     /// `net_key` of the settings the running core was started with.
     pub applied_net: String,
     /// Running programs for the per-app picker (filled in the background).
-    pub processes: Arc<std::sync::Mutex<Vec<String>>>,
+    pub processes: Arc<std::sync::Mutex<Vec<appicons::ProcInfo>>>,
+    /// Exe icons as RGBA by lower-case name; `None` = the exe has none.
+    pub icon_px: Arc<std::sync::Mutex<HashMap<String, Option<Vec<u8>>>>>,
+    pub icon_tex: HashMap<String, Option<egui::TextureHandle>>,
+    icon_wait: HashSet<String>,
+    /// The picker has loaded the process list once this visit.
+    pub procs_loaded: bool,
     pub app_input: String,
     pub dns_input: String,
     pub dns_custom: bool,
@@ -305,6 +312,10 @@ impl App {
             traffic_stop: Arc::new(AtomicBool::new(false)),
             applied_net: String::new(),
             processes: Arc::new(std::sync::Mutex::new(vec![])),
+            icon_px: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            icon_tex: HashMap::new(),
+            icon_wait: HashSet::new(),
+            procs_loaded: false,
             app_input: String::new(),
             dns_input: String::new(),
             dns_custom: false,
@@ -699,20 +710,78 @@ impl App {
         }
     }
 
-    pub fn add_app(&mut self, name: String) {
-        let name = name.trim().trim_matches('"').to_string();
+    /// Add a program by exe name or full path. Names typed by hand take the exact
+    /// spelling of a running process when one matches, since that is what the core compares.
+    pub fn add_app(&mut self, name: String, path: Option<String>) {
+        let raw = name.trim().trim_matches('"').to_string();
+        let (mut name, mut path) = match raw.rsplit_once(['\\', '/']) {
+            Some((_, file)) if path.is_none() => (file.to_string(), Some(raw.clone())),
+            _ => (raw, path),
+        };
+        if !name.contains('.') && !name.is_empty() {
+            name.push_str(".exe");
+        }
         if name.is_empty() || self.settings.apps.iter().any(|a| a.eq_ignore_ascii_case(&name)) {
             return;
         }
+        if let Some(p) = self.processes.lock().ok().and_then(|l| l.iter().find(|p| p.name.eq_ignore_ascii_case(&name)).cloned()) {
+            name = p.name;
+            path = path.or(p.path);
+        }
+        if let Some(p) = path {
+            self.settings.app_paths.insert(name.to_lowercase(), p);
+        }
         self.settings.apps.push(name);
         self.save();
+    }
+
+    pub fn remove_app(&mut self, i: usize) {
+        let name = self.settings.apps.remove(i);
+        self.settings.app_paths.remove(&name.to_lowercase());
+        self.save();
+    }
+
+    /// Icon texture for a program, loaded in the background on first use.
+    pub fn app_icon(&mut self, ctx: &egui::Context, name: &str, path: Option<&str>) -> Option<egui::TextureId> {
+        let key = name.to_lowercase();
+        if let Some(t) = self.icon_tex.get(&key) {
+            return t.as_ref().map(|t| t.id());
+        }
+        let ready = self.icon_px.lock().ok().and_then(|m| m.get(&key).cloned());
+        match ready {
+            Some(px) => {
+                let s = appicons::ICON_PX as usize;
+                let tex = px.map(|px| {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([s, s], &px);
+                    ctx.load_texture(format!("appicon-{key}"), img, egui::TextureOptions::LINEAR)
+                });
+                let id = tex.as_ref().map(|t| t.id());
+                self.icon_tex.insert(key, tex);
+                id
+            }
+            None => {
+                let (path, file) = (path.map(str::to_string), name.to_string());
+                if self.icon_wait.insert(key.clone()) {
+                    let (store, ctx) = (self.icon_px.clone(), ctx.clone());
+                    std::thread::spawn(move || {
+                        // Not running and never seen: look in the usual install folders.
+                        let px = path.or_else(|| appicons::find_exe(&file)).and_then(|p| appicons::icon_rgba(&p));
+                        if let Ok(mut m) = store.lock() {
+                            m.insert(key, px);
+                        }
+                        ctx.request_repaint();
+                    });
+                }
+                None
+            }
+        }
     }
 
     /// Refresh the running-programs list for the per-app picker.
     pub fn load_processes(&self) {
         let (list, ctx) = (self.processes.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let v = engine::running_apps();
+            let v = appicons::running();
             if let Ok(mut l) = list.lock() {
                 *l = v;
             }
@@ -722,6 +791,7 @@ impl App {
 
     pub fn open_settings(&mut self) {
         self.url_input = self.settings.sub_url.clone();
+        self.procs_loaded = false;
         self.screen = Screen::Settings;
     }
 

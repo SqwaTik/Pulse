@@ -4,15 +4,6 @@
 use super::*;
 use pulse_core::AppsMode;
 
-fn popup_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(c(0x1C1C21))
-        .stroke(Stroke::new(1.0, BORDER_HI))
-        .corner_radius(12)
-        .inner_margin(6)
-        .shadow(egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(140) })
-}
-
 pub(super) fn routing(app: &mut App, ui: &mut Ui) {
     section_title(ui, "МАРШРУТИЗАЦИЯ");
     let mut ru = app.settings.ru_direct;
@@ -81,125 +72,198 @@ pub(super) fn apps(app: &mut App, ui: &mut Ui) {
     }
     ui.add_space(8.0);
     let hint = match app.settings.apps_mode {
-        AppsMode::All => "Через VPN идёт всё. Выберите режим, чтобы пустить игры или банки напрямую.",
-        AppsMode::Exclude => "Эти программы ходят напрямую, остальные через VPN. Работает в режиме TUN.",
-        AppsMode::Only => "Через VPN только эти программы, остальное напрямую. Работает в режиме TUN.",
+        AppsMode::All => "Через VPN идёт всё. Добавьте программы и выберите режим, чтобы пустить игры или банки напрямую.",
+        AppsMode::Exclude => "Эти программы ходят напрямую, остальные через VPN. Нужен режим Авто или Служба.",
+        AppsMode::Only => "Через VPN только эти программы, остальное напрямую. Нужен режим Авто или Служба.",
     };
     para(ui, hint, regular(12.5), MUTED, 3);
-    if app.settings.apps_mode == AppsMode::All {
-        return;
+    if app.settings.apps_mode == AppsMode::All && !app.settings.apps.is_empty() {
+        ui.add_space(8.0);
+        warn_box(ui, "Список пока не действует: выберите режим выше.");
     }
-    ui.add_space(10.0);
+    if !app.procs_loaded {
+        app.procs_loaded = true;
+        app.load_processes();
+    }
+    ui.add_space(12.0);
 
-    // Chips with the chosen programs, wrapped into rows.
-    let mut remove = None;
+    // ---- chosen programs ----
     if !app.settings.apps.is_empty() {
+        sub_label(ui, &format!("ВЫБРАНО · {}", app.settings.apps.len()));
         let w = ui.available_width();
-        let font = regular(12.5);
-        let mut rows: Vec<Vec<(usize, f32)>> = vec![vec![]];
-        let mut x = 0.0;
-        for (i, a) in app.settings.apps.iter().enumerate() {
-            let tw = ui.fonts_mut(|f| f.layout_no_wrap(a.clone(), font.clone(), TEXT).size().x).min(w - 44.0);
-            let cw = tw + 40.0;
-            if x + cw > w && x > 0.0 {
-                rows.push(vec![]);
-                x = 0.0;
-            }
-            rows.last_mut().unwrap().push((i, cw));
-            x += cw + 6.0;
-        }
-        for row in rows {
-            let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
-            let mut x = r.left();
-            for (i, cw) in row {
-                let cr = Rect::from_min_size(pos2(x, r.top()), vec2(cw, 30.0));
-                ui.painter().rect_filled(cr, 8, SURF_HI);
-                ui.painter().rect_stroke(cr, 8, Stroke::new(1.0, BORDER_HI), StrokeKind::Inside);
-                text(ui, pos2(cr.left() + 12.0, cr.center().y), Align2::LEFT_CENTER, &app.settings.apps[i], font.clone(), TEXT, cw - 40.0);
-                let xr = Rect::from_center_size(pos2(cr.right() - 15.0, cr.center().y), vec2(22.0, 22.0));
+        let cols = ((w + 8.0) / 228.0).floor().max(1.0) as usize;
+        let cw = (w - 8.0 * (cols - 1) as f32) / cols as f32;
+        let mut remove = None;
+        let n = app.settings.apps.len();
+        for row in 0..n.div_ceil(cols) {
+            let (r, _) = ui.allocate_exact_size(vec2(w, 46.0), Sense::hover());
+            for col in 0..cols {
+                let i = row * cols + col;
+                if i >= n {
+                    break;
+                }
                 let name = app.settings.apps[i].clone();
+                let cr = Rect::from_min_size(pos2(r.left() + col as f32 * (cw + 8.0), r.top()), vec2(cw, 46.0));
+                let card = ui.interact(cr, Id::unique(("app-card", &name)), Sense::hover());
+                let h = anim(ui, ("app-card-h", &name), card.hovered(), FAST);
+                ui.painter().rect_filled(cr, 10, mix(SURF, SURF_HI, 0.6 + 0.4 * h));
+                ui.painter().rect_stroke(cr, 10, Stroke::new(1.0, mix(BORDER_HI, FOCUS, h)), StrokeKind::Inside);
+                let path = app.settings.app_paths.get(&name.to_lowercase()).cloned().or_else(|| running_path(app, &name));
+                let ir = Rect::from_center_size(pos2(cr.left() + 25.0, cr.center().y), vec2(26.0, 26.0));
+                app_glyph(app, ui, &name, path.as_deref(), ir);
+                text(ui, pos2(cr.left() + 46.0, cr.center().y), Align2::LEFT_CENTER, pretty(&name), regular(13.0), TEXT, cw - 84.0);
+                let xr = Rect::from_center_size(pos2(cr.right() - 20.0, cr.center().y), vec2(26.0, 26.0));
                 let resp = ui
                     .interact(xr, Id::unique(("chip-x", &name)), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                let h = anim(ui, ("chip-h", &name), resp.hovered(), FAST);
-                if h > 0.0 {
-                    ui.painter().rect_filled(xr, 6, c(0x2F2F38).gamma_multiply(h));
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Убрать");
+                let xh = anim(ui, ("chip-h", &name), resp.hovered(), FAST);
+                if xh > 0.0 {
+                    ui.painter().rect_filled(xr, 7, c(0x2F2F38).gamma_multiply(xh));
                 }
-                icon(ui, "x", Rect::from_center_size(xr.center(), vec2(11.0, 11.0)), mix(FAINT, TEXT, h));
+                icon(ui, "x", Rect::from_center_size(xr.center(), vec2(11.0, 11.0)), mix(FAINT, TEXT, xh.max(h * 0.5)));
                 if resp.clicked() {
                     remove = Some(i);
                 }
-                x += cw + 6.0;
             }
-            ui.add_space(6.0);
+            ui.add_space(8.0);
         }
-        ui.add_space(4.0);
-    }
-    if let Some(i) = remove {
-        app.settings.apps.remove(i);
-        app.save();
+        if let Some(i) = remove {
+            app.remove_app(i);
+        }
+        ui.add_space(6.0);
     }
 
-    // Input + "add" + "pick from running".
+    // ---- search / manual add ----
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
-    let (pick_w, add_w) = (150.0, 96.0);
-    let fr = Rect::from_min_max(r.min, pos2(r.right() - pick_w - add_w - 12.0, r.bottom()));
-    let committed = field(ui, "app-in", &mut app.app_input, "Discord.exe", fr);
+    let (add_w, ref_w) = (96.0, 38.0);
+    let fr = Rect::from_min_max(r.min, pos2(r.right() - add_w - ref_w - 12.0, r.bottom()));
+    let committed = field(ui, "app-in", &mut app.app_input, "Найти программу или вписать game.exe", fr);
     let enter = committed && ui.input(|i| i.key_pressed(Key::Enter));
     let ar = Rect::from_min_size(pos2(fr.right() + 6.0, r.top()), vec2(add_w, 38.0));
-    let add = small_button(ui, "app-add", ar, "Добавить").clicked();
-    if (add || enter) && !app.app_input.trim().is_empty() {
-        let name = app.app_input.trim().to_string();
-        app.add_app(name);
-        app.app_input.clear();
-    }
-    let pr = Rect::from_min_size(pos2(ar.right() + 6.0, r.top()), vec2(pick_w, 38.0));
-    let resp = small_button(ui, "app-pick", pr, "Из запущенных…");
-    if resp.clicked() {
+    let add = small_button(ui, "app-add", ar, "Добавить").on_hover_text("Добавить по имени файла или полному пути").clicked();
+    let rr = Rect::from_min_size(pos2(ar.right() + 6.0, r.top()), vec2(ref_w, 38.0));
+    let refresh = small_button(ui, "app-refresh", rr, "").on_hover_text("Обновить список запущенных");
+    icon(ui, "refresh", Rect::from_center_size(rr.center(), vec2(15.0, 15.0)), if refresh.hovered() { TEXT } else { MUTED });
+    if refresh.clicked() {
         app.load_processes();
     }
-    let menu_id = Id::unique("proc-menu");
-    let mut picked = None;
-    // Open towards whichever side has more room, so the list is never squashed to 2 rows.
-    let screen = ui.ctx().content_rect();
-    let below = screen.bottom() - resp.rect.bottom();
-    let above = resp.rect.top() - screen.top();
-    let (align, room) = if below >= above { (egui::RectAlign::BOTTOM_END, below) } else { (egui::RectAlign::TOP_END, above) };
-    let list_h = (room - 40.0).clamp(120.0, 340.0);
-    egui::Popup::menu(&resp)
-        .id(menu_id)
-        .align(align)
-        .align_alternatives(&[])
-        .gap(6.0)
-        .width(280.0)
-        .frame(popup_frame())
-        .show(|ui| {
-            let list = app.processes.lock().map(|l| l.clone()).unwrap_or_default();
-            if list.is_empty() {
-                let (r, _) = ui.allocate_exact_size(vec2(268.0, 40.0), Sense::hover());
-                text(ui, r.center(), Align2::CENTER_CENTER, "Загрузка…", regular(12.5), FAINT, 260.0);
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-                return;
-            }
-            egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                for name in list.iter().filter(|n| !app.settings.apps.iter().any(|a| a.eq_ignore_ascii_case(n))) {
-                    let (rect, resp) = ui.allocate_exact_size(vec2(262.0, 32.0), Sense::click());
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if resp.hovered() {
-                        ui.painter().rect_filled(rect, 7, SURF_HI);
-                    }
-                    text(ui, pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER, name, regular(13.0), TEXT, 240.0);
-                    if resp.clicked() {
-                        picked = Some(name.clone());
-                    }
-                }
-            });
-        });
-    if let Some(n) = picked {
-        app.add_app(n);
-        egui::Popup::close_id(ui.ctx(), menu_id);
+    let query = app.app_input.trim().to_lowercase();
+    let list = app.processes.lock().map(|l| l.clone()).unwrap_or_default();
+    let found: Vec<_> = list
+        .into_iter()
+        .filter(|p| !app.settings.apps.iter().any(|a| a.eq_ignore_ascii_case(&p.name)))
+        .filter(|p| query.is_empty() || p.name.to_lowercase().contains(&query))
+        .collect();
+    if (add || enter) && !query.is_empty() {
+        // Enter on a search that matches exactly one program adds that one.
+        let (name, path) = match found.as_slice() {
+            [one] if enter => (one.name.clone(), one.path.clone()),
+            _ => (app.app_input.trim().to_string(), None),
+        };
+        app.add_app(name, path);
+        app.app_input.clear();
     }
+    ui.add_space(14.0);
+
+    // ---- suggestions: running programs ----
+    sub_label(ui, if query.is_empty() { "ЗАПУЩЕНО СЕЙЧАС · нажмите, чтобы добавить" } else { "НАЙДЕНО" });
+    if found.is_empty() {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+        let msg = if app.processes.lock().map(|l| l.is_empty()).unwrap_or(true) {
+            "Загрузка списка программ…"
+        } else if query.is_empty() {
+            "Все запущенные программы уже в списке"
+        } else {
+            "Не запущено. Нажмите «Добавить», чтобы вписать это имя"
+        };
+        text(ui, pos2(r.left() + 2.0, r.center().y), Align2::LEFT_CENTER, msg, regular(12.5), FAINT, r.width());
+        return;
+    }
+    let w = ui.available_width();
+    let cols = ((w + 8.0) / 132.0).floor().max(2.0) as usize;
+    let tw = (w - 8.0 * (cols - 1) as f32) / cols as f32;
+    let max = if query.is_empty() { cols * 4 } else { cols * 6 };
+    let shown = found.len().min(max);
+    let mut picked = None;
+    for row in 0..shown.div_ceil(cols) {
+        let (r, _) = ui.allocate_exact_size(vec2(w, 84.0), Sense::hover());
+        for col in 0..cols {
+            let i = row * cols + col;
+            if i >= shown {
+                break;
+            }
+            let p = &found[i];
+            let tr = Rect::from_min_size(pos2(r.left() + col as f32 * (tw + 8.0), r.top()), vec2(tw, 84.0));
+            let resp = ui
+                .interact(tr, Id::unique(("app-sug", &p.name)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(p.path.as_deref().unwrap_or(&p.name));
+            let h = anim(ui, ("app-sug-h", &p.name), resp.hovered(), FAST);
+            let down = resp.is_pointer_button_down_on();
+            let tr2 = tr.shrink(if down { 1.5 } else { 0.0 }).translate(vec2(0.0, -1.5 * h));
+            ui.painter().rect_filled(tr2, 12, mix(SURF, SURF_HI, h));
+            ui.painter().rect_stroke(tr2, 12, Stroke::new(1.0, mix(BORDER, BORDER_HI, 0.4 + 0.6 * h)), StrokeKind::Inside);
+            let ir = Rect::from_center_size(pos2(tr2.center().x, tr2.top() + 30.0), vec2(32.0, 32.0));
+            app_glyph(app, ui, &p.name, p.path.as_deref(), ir);
+            text(ui, pos2(tr2.center().x, tr2.bottom() - 18.0), Align2::CENTER_CENTER, pretty(&p.name), regular(12.0), mix(MUTED, TEXT, h), tw - 16.0);
+            if h > 0.01 {
+                let br = Rect::from_center_size(pos2(tr2.right() - 14.0, tr2.top() + 14.0), vec2(18.0, 18.0));
+                ui.painter().circle_filled(br.center(), 9.0, LIGHT.gamma_multiply(h));
+                icon(ui, "plus", br.shrink(4.0), c(0x111114).gamma_multiply(h));
+            }
+            if resp.clicked() {
+                picked = Some((p.name.clone(), p.path.clone()));
+            }
+        }
+        ui.add_space(8.0);
+    }
+    if found.len() > shown {
+        para(ui, &format!("Ещё {} — начните вводить имя в поиске", found.len() - shown), regular(12.0), FAINT, 1);
+    }
+    if let Some((n, path)) = picked {
+        app.add_app(n, path);
+    }
+}
+
+/// "Discord.exe" → "Discord" for display; the stored name keeps the extension.
+fn pretty(name: &str) -> &str {
+    name.strip_suffix(".exe").or_else(|| name.strip_suffix(".EXE")).unwrap_or(name)
+}
+
+fn running_path(app: &App, name: &str) -> Option<String> {
+    let l = app.processes.lock().ok()?;
+    l.iter().find(|p| p.name.eq_ignore_ascii_case(name)).and_then(|p| p.path.clone())
+}
+
+/// The program's icon, or a coloured letter tile while it loads / when it has none.
+fn app_glyph(app: &mut App, ui: &Ui, name: &str, path: Option<&str>, rect: Rect) {
+    if let Some(tex) = app.app_icon(ui.ctx(), name, path) {
+        ui.painter().image(tex, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        return;
+    }
+    let hue = name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    let tints = [0x3B82F6, 0x8B5CF6, 0x10B981, 0xF59E0B, 0xEF4444, 0x06B6D4, 0xEC4899, 0x84CC16];
+    let col = c(tints[(hue % tints.len() as u32) as usize]);
+    ui.painter().rect_filled(rect, rect.width() * 0.28, col.gamma_multiply(0.22));
+    ui.painter().rect_stroke(rect, rect.width() * 0.28, Stroke::new(1.0, col.gamma_multiply(0.5)), StrokeKind::Inside);
+    let letter: String = pretty(name).chars().find(|ch| ch.is_alphanumeric()).map(|ch| ch.to_uppercase().collect()).unwrap_or_default();
+    text(ui, rect.center(), Align2::CENTER_CENTER, &letter, bold(rect.width() * 0.48), col, rect.width());
+}
+
+fn sub_label(ui: &mut Ui, s: &str) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    text(ui, pos2(r.left() + 2.0, r.center().y), Align2::LEFT_CENTER, s, regular(11.0), FAINT, r.width());
+    ui.add_space(4.0);
+}
+
+fn warn_box(ui: &mut Ui, s: &str) {
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+    ui.painter().rect_filled(r, 10, AMBER.gamma_multiply(0.08));
+    ui.painter().rect_stroke(r, 10, Stroke::new(1.0, AMBER.gamma_multiply(0.35)), StrokeKind::Inside);
+    icon(ui, "alert", Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), vec2(15.0, 15.0)), AMBER);
+    text(ui, pos2(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, s, regular(12.5), AMBER, w - 48.0);
 }
 
 pub(super) fn dns(app: &mut App, ui: &mut Ui) {
