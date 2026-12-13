@@ -724,3 +724,39 @@ pub mod rivals {
     #[cfg(not(windows))]
     pub fn resume_now() {}
 }
+
+/// Bound the batch without serializing independent delay requests.
+pub fn measure(queue: &[usize], threads: usize, cancel: &AtomicBool, probe: impl Fn(usize) + Sync) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let worker = || {
+            while !cancel.load(Ordering::Relaxed) {
+                let Some(&i) = queue.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                probe(i);
+            }
+        };
+        for _ in 1..threads {
+            if std::thread::Builder::new().spawn_scoped(scope, worker).is_err() {
+                break;
+            }
+        }
+        worker();
+    });
+}
+
+#[test]
+#[ignore = "timing benchmark with deterministic simulated latency"]
+fn ping_batch() {
+    use std::sync::atomic::AtomicUsize;
+    let queue: Vec<_> = (0..192).collect();
+    for threads in [8, pulse_core::Settings::default().ping_threads as usize] {
+        let start = Instant::now();
+        let hits = AtomicUsize::new(0);
+        measure(&queue, threads, &AtomicBool::new(false), |_| {
+            std::thread::sleep(Duration::from_millis(250));
+            hits.fetch_add(1, Ordering::Relaxed);
+        });
+        println!("{threads} workers: {:?}, {} results", start.elapsed(), hits.load(Ordering::Relaxed));
+        assert_eq!(hits.load(Ordering::Relaxed), queue.len());
+    }
+}

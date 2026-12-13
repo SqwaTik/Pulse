@@ -73,19 +73,67 @@ pub(super) fn apps(app: &mut App, ui: &mut Ui) {
     ui.add_space(8.0);
     let hint = match app.settings.apps_mode {
         AppsMode::All => "Через VPN идёт всё. Добавьте программы и выберите режим, чтобы пустить игры или банки напрямую.",
-        AppsMode::Exclude => "Эти программы ходят напрямую, остальные через VPN. Нужен режим Авто или Служба.",
-        AppsMode::Only => "Через VPN только эти программы, остальное напрямую. Нужен режим Авто или Служба.",
+        AppsMode::Exclude => "Эти программы ходят напрямую, остальные через VPN. Для всех программ выберите Авто или Службу.",
+        AppsMode::Only => "Через VPN только эти программы, остальное напрямую. Для всех программ выберите Авто или Службу.",
     };
     para(ui, hint, regular(12.5), MUTED, 3);
     if app.settings.apps_mode == AppsMode::All && !app.settings.apps.is_empty() {
         ui.add_space(8.0);
         warn_box(ui, "Список пока не действует: выберите режим выше.");
     }
-    if !app.procs_loaded {
-        app.procs_loaded = true;
-        app.load_processes();
+    if app.settings.apps_mode == AppsMode::Only && app.settings.apps.is_empty() {
+        warn_box(ui, "Для подключения выберите хотя бы одну программу.");
+    } else if app.settings.apps_mode != AppsMode::All && app.settings.mode == ModePref::Proxy {
+        warn_box(ui, "Учитываются только программы с системным прокси.");
     }
     ui.add_space(12.0);
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(vec2(w, 38.0), Sense::hover());
+    let button = small_button(ui, "pick-apps", r, &format!("Выбрать приложения  ·  {}", app.settings.apps.len()));
+    if button.clicked() {
+        app.load_processes();
+    }
+    egui::Popup::from_toggle_button_response(&button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(w)
+        .show(|ui| {
+            let height = (ui.ctx().content_rect().height() * 0.6).min(480.0);
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| app_picker(app, ui));
+        });
+}
+
+fn app_picker(app: &mut App, ui: &mut Ui) {
+    // ---- search / manual add ----
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    let (add_w, ref_w) = (96.0, 38.0);
+    let fr = Rect::from_min_max(r.min, pos2(r.right() - add_w - ref_w - 12.0, r.bottom()));
+    let committed = field(ui, "app-in", &mut app.app_input, "Найти программу или вписать game.exe", fr);
+    let enter = committed && ui.input(|i| i.key_pressed(Key::Enter));
+    let ar = Rect::from_min_size(pos2(fr.right() + 6.0, r.top()), vec2(add_w, 38.0));
+    let add = small_button(ui, "app-add", ar, "Добавить").on_hover_text("Добавить по имени файла или полному пути").clicked();
+    let rr = Rect::from_min_size(pos2(ar.right() + 6.0, r.top()), vec2(ref_w, 38.0));
+    let refresh = small_button(ui, "app-refresh", rr, "").on_hover_text("Обновить список программ");
+    icon(ui, "refresh", Rect::from_center_size(rr.center(), vec2(15.0, 15.0)), if refresh.hovered() { TEXT } else { MUTED });
+    if refresh.clicked() {
+        app.load_processes();
+    }
+    let query = app.app_input.trim().to_lowercase();
+    let list = app.processes.lock().map(|l| l.clone()).unwrap_or_default();
+    let found: Vec<_> = list
+        .into_iter()
+        .filter(|p| !app.settings.apps.iter().any(|a| a.eq_ignore_ascii_case(&p.name)))
+        .filter(|p| query.is_empty() || p.name.to_lowercase().contains(&query))
+        .collect();
+    if (add || enter) && !query.is_empty() {
+        // Enter on a search that matches exactly one program adds that one.
+        let (name, path) = match found.as_slice() {
+            [one] if enter => (one.name.clone(), one.path.clone()),
+            _ => (app.app_input.trim().to_string(), None),
+        };
+        app.add_app(name, path);
+        app.app_input.clear();
+    }
+    ui.add_space(14.0);
 
     // ---- chosen programs ----
     if !app.settings.apps.is_empty() {
@@ -134,48 +182,16 @@ pub(super) fn apps(app: &mut App, ui: &mut Ui) {
         ui.add_space(6.0);
     }
 
-    // ---- search / manual add ----
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
-    let (add_w, ref_w) = (96.0, 38.0);
-    let fr = Rect::from_min_max(r.min, pos2(r.right() - add_w - ref_w - 12.0, r.bottom()));
-    let committed = field(ui, "app-in", &mut app.app_input, "Найти программу или вписать game.exe", fr);
-    let enter = committed && ui.input(|i| i.key_pressed(Key::Enter));
-    let ar = Rect::from_min_size(pos2(fr.right() + 6.0, r.top()), vec2(add_w, 38.0));
-    let add = small_button(ui, "app-add", ar, "Добавить").on_hover_text("Добавить по имени файла или полному пути").clicked();
-    let rr = Rect::from_min_size(pos2(ar.right() + 6.0, r.top()), vec2(ref_w, 38.0));
-    let refresh = small_button(ui, "app-refresh", rr, "").on_hover_text("Обновить список запущенных");
-    icon(ui, "refresh", Rect::from_center_size(rr.center(), vec2(15.0, 15.0)), if refresh.hovered() { TEXT } else { MUTED });
-    if refresh.clicked() {
-        app.load_processes();
-    }
-    let query = app.app_input.trim().to_lowercase();
-    let list = app.processes.lock().map(|l| l.clone()).unwrap_or_default();
-    let found: Vec<_> = list
-        .into_iter()
-        .filter(|p| !app.settings.apps.iter().any(|a| a.eq_ignore_ascii_case(&p.name)))
-        .filter(|p| query.is_empty() || p.name.to_lowercase().contains(&query))
-        .collect();
-    if (add || enter) && !query.is_empty() {
-        // Enter on a search that matches exactly one program adds that one.
-        let (name, path) = match found.as_slice() {
-            [one] if enter => (one.name.clone(), one.path.clone()),
-            _ => (app.app_input.trim().to_string(), None),
-        };
-        app.add_app(name, path);
-        app.app_input.clear();
-    }
-    ui.add_space(14.0);
-
     // ---- suggestions: running programs ----
-    sub_label(ui, if query.is_empty() { "ЗАПУЩЕНО СЕЙЧАС · нажмите, чтобы добавить" } else { "НАЙДЕНО" });
+    sub_label(ui, if query.is_empty() { "ДОСТУПНЫЕ ПРОГРАММЫ" } else { "НАЙДЕНО" });
     if found.is_empty() {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
         let msg = if app.processes.lock().map(|l| l.is_empty()).unwrap_or(true) {
             "Загрузка списка программ…"
         } else if query.is_empty() {
-            "Все запущенные программы уже в списке"
+            "Все программы уже в списке"
         } else {
-            "Не запущено. Нажмите «Добавить», чтобы вписать это имя"
+            "Не найдено. Нажмите «Добавить», чтобы вписать это имя"
         };
         text(ui, pos2(r.left() + 2.0, r.center().y), Align2::LEFT_CENTER, msg, regular(12.5), FAINT, r.width());
         return;
@@ -183,8 +199,7 @@ pub(super) fn apps(app: &mut App, ui: &mut Ui) {
     let w = ui.available_width();
     let cols = ((w + 8.0) / 132.0).floor().max(2.0) as usize;
     let tw = (w - 8.0 * (cols - 1) as f32) / cols as f32;
-    let max = if query.is_empty() { cols * 4 } else { cols * 6 };
-    let shown = found.len().min(max);
+    let shown = found.len();
     let mut picked = None;
     for row in 0..shown.div_ceil(cols) {
         let (r, _) = ui.allocate_exact_size(vec2(w, 84.0), Sense::hover());
@@ -195,6 +210,7 @@ pub(super) fn apps(app: &mut App, ui: &mut Ui) {
             }
             let p = &found[i];
             let tr = Rect::from_min_size(pos2(r.left() + col as f32 * (tw + 8.0), r.top()), vec2(tw, 84.0));
+            if !ui.is_rect_visible(tr) { continue; }
             let resp = ui
                 .interact(tr, Id::unique(("app-sug", &p.name)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -217,9 +233,6 @@ pub(super) fn apps(app: &mut App, ui: &mut Ui) {
             }
         }
         ui.add_space(8.0);
-    }
-    if found.len() > shown {
-        para(ui, &format!("Ещё {} — начните вводить имя в поиске", found.len() - shown), regular(12.0), FAINT, 1);
     }
     if let Some((n, path)) = picked {
         app.add_app(n, path);
@@ -377,10 +390,11 @@ pub(super) fn ping(app: &mut App, ui: &mut Ui) {
     }
     ui.add_space(14.0);
     row_label(ui, "Одновременно", "Больше — быстрее проверка; меньше — точнее на слабом интернете");
-    let th = [4u32, 8, 16, 32];
+    let th = [4u32, 8, 16, 32, 96];
     let cur = th.iter().position(|t| *t == app.settings.ping_threads);
-    if let Some(k) = seg(ui, "ping-th", &["4", "8", "16", "32"], cur, 34.0) {
+    if let Some(k) = seg(ui, "ping-th", &["4", "8", "16", "32", "96"], cur, 34.0) {
         app.settings.ping_threads = th[k];
+        app.settings.ping_configured = true;
         app.save();
     }
 }

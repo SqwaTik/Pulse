@@ -1,0 +1,15 @@
+<resources>
+    <style name="Pulse" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0A0A0C</item>
+        <item name="android:colorAccent">#EDEDEF</item>
+        <item name="android:alertDialogTheme">@style/PulseDialog</item>
+    </style>
+    <style name="PulseDialog" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/surface</item>
+        <item name="android:colorAccent">#EDEDEF</item>
+        <item name="android:colorControlActivated">#EDEDEF</item>
+        <item name="android:colorBackground">#0E0E11</item>
+        <item name="android:textColorPrimary">#F4F4F5</item>
+        <item name="android:textColorSecondary">#A0A0AB</item>
+    </style>
+</resources>

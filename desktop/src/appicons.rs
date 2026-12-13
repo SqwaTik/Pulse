@@ -14,6 +14,8 @@ pub const ICON_PX: i32 = 48;
 /// User programs: unique by name, sorted, without system ones (anything under `C:\Windows`).
 pub fn running() -> Vec<ProcInfo> {
     let mut v = imp::list();
+    #[cfg(windows)]
+    v.extend(imp::registered());
     v.retain(|p| {
         let low = p.name.to_lowercase();
         let sys = p.path.as_deref().map(|x| x.to_lowercase()).is_some_and(|x| {
@@ -39,6 +41,10 @@ pub fn running() -> Vec<ProcInfo> {
 /// Best-effort search for an installed exe (two folders deep under the usual roots, Steam games too).
 pub fn find_exe(name: &str) -> Option<String> {
     use std::path::PathBuf;
+    #[cfg(windows)]
+    if let Some(app) = imp::registered().into_iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
+        return app.path;
+    }
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
     let mut roots: Vec<PathBuf> = [env("LOCALAPPDATA").map(|p| p.join("Programs")), env("ProgramFiles"), env("ProgramFiles(x86)"), env("APPDATA"), env("LOCALAPPDATA")]
         .into_iter()
@@ -98,6 +104,30 @@ mod imp {
     fn wstr(b: &[u16]) -> String {
         let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
         String::from_utf16_lossy(&b[..n])
+    }
+
+    /// App Paths includes installed programs even when they have no running process.
+    pub fn registered() -> Vec<ProcInfo> {
+        use winreg::{enums::*, RegKey};
+        let mut apps = Vec::new();
+        for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            for view in [KEY_WOW64_32KEY, KEY_WOW64_64KEY] {
+                let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(
+                    r"Software\Microsoft\Windows\CurrentVersion\App Paths", KEY_READ | view,
+                ) else { continue };
+                for sub in key.enum_keys().flatten() {
+                    let Ok(raw) = key.open_subkey(&sub).and_then(|k| k.get_value::<String, _>("")) else { continue };
+                    let path = raw.trim_matches('"');
+                    if path.as_bytes().get(1) != Some(&b':') || !std::path::Path::new(path).is_file() {
+                        continue;
+                    }
+                    if let Some(name) = path.rsplit('\\').next() {
+                        apps.push(ProcInfo { name: name.into(), path: Some(path.into()) });
+                    }
+                }
+            }
+        }
+        apps
     }
 
     fn path_of(pid: u32) -> Option<String> {

@@ -82,6 +82,7 @@ pub struct Settings {
     // ---- latency test ----
     pub ping_timeout_ms: u32,
     pub ping_threads: u32,
+    pub ping_configured: bool,
 
     // ---- more subscriptions / favorites ----
     /// Extra subscription links after `sub_url` (same secrecy: never logged).
@@ -184,7 +185,8 @@ impl Default for Settings {
             proxy_port: 2080,
             tcp_fast_open: false,
             ping_timeout_ms: 3000,
-            ping_threads: 8,
+            ping_threads: 96,
+            ping_configured: false,
             extra_subs: vec![],
             favorites: vec![],
             folded_subs: vec![],
@@ -203,7 +205,7 @@ impl Settings {
             self.proxy_port = 2080;
         }
         self.ping_timeout_ms = self.ping_timeout_ms.clamp(1000, 10000);
-        self.ping_threads = self.ping_threads.clamp(1, 32);
+        self.ping_threads = self.ping_threads.clamp(1, 96);
         self.apps.retain(|a| !a.trim().is_empty());
         self.extra_subs.retain(|u| !u.trim().is_empty() && u.trim() != self.sub_url);
         self.extra_subs.dedup();

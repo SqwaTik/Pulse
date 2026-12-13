@@ -281,11 +281,23 @@ pub fn singbox_config(nodes: &[Node], o: &BuildOpts) -> Value {
     if !o.direct_processes.is_empty() {
         rules.push(json!({ "process_name": o.direct_processes, "outbound": "direct" }));
     }
-    let only_apps = desktop && net.apps_mode == AppsMode::Only && !net.apps.is_empty();
+    // sing-box's process_name is case-sensitive, Windows executable names aren't.
+    let patterns: Vec<_> = net.apps.iter().map(|name| {
+        let mut pattern = String::from(r"(?i)(?:^|[\\/])");
+        for ch in name.chars() {
+            if r"\.+*?()|[]{}^$".contains(ch) {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        pattern.push('$');
+        pattern
+    }).collect();
+    let only_apps = desktop && net.apps_mode == AppsMode::Only;
     if desktop && !net.apps.is_empty() {
         match net.apps_mode {
-            AppsMode::Exclude => rules.push(json!({ "process_name": net.apps, "outbound": "direct" })),
-            AppsMode::Only => rules.push(json!({ "process_name": net.apps, "outbound": SELECT_TAG })),
+            AppsMode::Exclude => rules.push(json!({ "process_path_regex": patterns, "outbound": "direct" })),
+            AppsMode::Only => rules.push(json!({ "process_path_regex": patterns, "outbound": SELECT_TAG })),
             AppsMode::All => {}
         }
     }
@@ -309,10 +321,10 @@ pub fn singbox_config(nodes: &[Node], o: &BuildOpts) -> Value {
         }
     }
     if desktop && net.apps_mode == AppsMode::Exclude && !net.apps.is_empty() {
-        dns_rules.push(json!({ "process_name": net.apps, "action": "route", "server": "local" }));
+        dns_rules.push(json!({ "process_path_regex": patterns, "action": "route", "server": "local" }));
     }
-    if only_apps {
-        dns_rules.push(json!({ "process_name": net.apps, "action": "route", "server": "remote" }));
+    if only_apps && !patterns.is_empty() {
+        dns_rules.push(json!({ "process_path_regex": patterns, "action": "route", "server": "remote" }));
     }
 
     let mut cfg = json!({
@@ -423,8 +435,31 @@ mod tests {
         let c = singbox_config(&nodes, &o);
         assert_eq!(c["route"]["final"], "direct");
         let rules = c["route"]["rules"].as_array().unwrap();
-        assert!(rules.iter().any(|r| r["process_name"][0] == "Discord.exe" && r["outbound"] == SELECT_TAG));
-        assert_eq!(c["inbounds"][0]["address"].as_array().unwrap().len(), 1);
+        assert!(rules.iter().any(|r| r["process_path_regex"][0] == r"(?i)(?:^|[\\/])Discord\.exe$" && r["outbound"] == SELECT_TAG));
+        assert_eq!(c["dns"]["final"], "local");
+        let mut o = o;
+        for mode in [AppsMode::Exclude, AppsMode::Only, AppsMode::All] {
+            o.net.apps_mode = mode;
+            for empty in [true, false] {
+                o.net.apps = if empty { vec![] } else { vec!["a+(b).exe".into()] };
+                let c = singbox_config(&nodes, &o);
+                let only = mode == AppsMode::Only;
+                assert_eq!(c["route"]["final"], if only { "direct" } else { SELECT_TAG });
+                assert_eq!(c["dns"]["final"], if only { "local" } else { "remote" });
+                for (section, field, target) in [
+                    ("route", "outbound", if only { SELECT_TAG } else { "direct" }),
+                    ("dns", "server", if only { "remote" } else { "local" }),
+                ] {
+                    let matched = c[section]["rules"].as_array().unwrap().iter()
+                        .find(|r| r.get("process_path_regex").is_some());
+                    assert_eq!(matched.is_some(), !empty && mode != AppsMode::All);
+                    if let Some(rule) = matched {
+                        assert_eq!(rule[field], target);
+                        assert!(rule["process_path_regex"][0].as_str().unwrap().ends_with(r"a\+\(b\)\.exe$"));
+                    }
+                }
+            }
+        }
     }
 }
 

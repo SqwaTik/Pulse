@@ -1,6 +1,6 @@
 # Pulse
 
-A fast VPN launcher for Windows, built on the sing-box and Xray cores (Rust + egui).
+Pulse is a VPN client for Windows and [Android](android/README.md). Windows uses Rust, egui, sing-box and Xray. Android shares the Rust subscription parser and runs sing-box through VpnService.
 
 - Paste a subscription link and connect; the fastest server is picked automatically.
 - TUN (whole system), system proxy, or Auto mode.
@@ -8,7 +8,11 @@ A fast VPN launcher for Windows, built on the sing-box and Xray cores (Rust + eg
 - Russian sites directly, ad blocking, per-app routing, custom DNS.
 - Auto-reconnect when the network drops, and silent signed auto-updates from GitHub Releases.
 
-## Install
+## Android
+
+Download `Pulse.apk` from [Releases](https://github.com/SqwaTik/Pulse/releases). Supports Android 8–17 on ARM64 and x86-64. The Android build skips XHTTP nodes.
+
+## Windows installation
 
 Download `PulseSetup.exe` from [Releases](https://github.com/SqwaTik/Pulse/releases) and run it. It installs
 Pulse with the cores for the current user, and can also install the Pulse service, shortcuts and autostart.
@@ -42,4 +46,4 @@ into `core/` next to the built exe.
 
 ## License
 
-MIT. sing-box (GPLv3) and Xray (MPL 2.0) are separate programs distributed with their own licenses.
+Windows and the shared Rust sources use MIT. On Windows, sing-box (GPLv3) and Xray (MPL 2.0) are separate programs distributed with their own licenses. The Android application links libbox and is distributed under [GPL-3.0-or-later](android/COPYING).

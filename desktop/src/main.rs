@@ -151,7 +151,6 @@ pub struct App {
     pub icon_tex: HashMap<String, Option<egui::TextureHandle>>,
     icon_wait: HashSet<String>,
     /// The picker has loaded the process list once this visit.
-    pub procs_loaded: bool,
     pub app_input: String,
     pub dns_input: String,
     pub dns_custom: bool,
@@ -232,6 +231,10 @@ fn load_settings() -> Settings {
         .ok()
         .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
         .map(|mut s| {
+            // Older versions saved the default of 8 even if the user never changed it.
+            if s.ping_threads == 8 && !s.ping_configured {
+                s.ping_threads = Settings::default().ping_threads;
+            }
             s.sanitize();
             s
         })
@@ -315,7 +318,6 @@ impl App {
             icon_px: Arc::new(std::sync::Mutex::new(HashMap::new())),
             icon_tex: HashMap::new(),
             icon_wait: HashSet::new(),
-            procs_loaded: false,
             app_input: String::new(),
             dns_input: String::new(),
             dns_custom: false,
@@ -584,6 +586,10 @@ impl App {
     }
 
     pub fn resolve_mode(&self) -> Mode {
+        if self.settings.mode == ModePref::Auto && self.settings.apps_mode != pulse_core::AppsMode::All
+            && !self.settings.apps.is_empty() {
+            return Mode::Tun;
+        }
         match self.settings.mode {
             ModePref::Tun | ModePref::Service => Mode::Tun,
             ModePref::Proxy => Mode::Proxy,
@@ -607,6 +613,11 @@ impl App {
             return;
         }
         let mode = self.resolve_mode();
+        if self.settings.apps_mode == pulse_core::AppsMode::Only && self.settings.apps.is_empty() {
+            self.disconnect();
+            self.status = Status::Error("Выберите хотя бы одно приложение в маршрутах".into());
+            return;
+        }
         self.connect_started = Some(Instant::now());
         log!("connect: {mode:?}, {} servers, auto={}", self.nodes.len(), self.settings.auto_server);
         // Without admin rights TUN runs in the Pulse service (installed on first use, one UAC prompt).
@@ -718,7 +729,7 @@ impl App {
             Some((_, file)) if path.is_none() => (file.to_string(), Some(raw.clone())),
             _ => (raw, path),
         };
-        if !name.contains('.') && !name.is_empty() {
+        if !name.to_lowercase().ends_with(".exe") && !name.is_empty() {
             name.push_str(".exe");
         }
         if name.is_empty() || self.settings.apps.iter().any(|a| a.eq_ignore_ascii_case(&name)) {
@@ -743,7 +754,7 @@ impl App {
 
     /// Icon texture for a program, loaded in the background on first use.
     pub fn app_icon(&mut self, ctx: &egui::Context, name: &str, path: Option<&str>) -> Option<egui::TextureId> {
-        let key = name.to_lowercase();
+        let key = format!("{}|{}", name.to_lowercase(), path.unwrap_or_default());
         if let Some(t) = self.icon_tex.get(&key) {
             return t.as_ref().map(|t| t.id());
         }
@@ -765,7 +776,8 @@ impl App {
                     let (store, ctx) = (self.icon_px.clone(), ctx.clone());
                     std::thread::spawn(move || {
                         // Not running and never seen: look in the usual install folders.
-                        let px = path.or_else(|| appicons::find_exe(&file)).and_then(|p| appicons::icon_rgba(&p));
+                        let px = path.as_deref().and_then(appicons::icon_rgba)
+                            .or_else(|| appicons::find_exe(&file).and_then(|p| appicons::icon_rgba(&p)));
                         if let Ok(mut m) = store.lock() {
                             m.insert(key, px);
                         }
@@ -791,7 +803,6 @@ impl App {
 
     pub fn open_settings(&mut self) {
         self.url_input = self.settings.sub_url.clone();
-        self.procs_loaded = false;
         self.screen = Screen::Settings;
     }
 
@@ -865,10 +876,8 @@ impl App {
         let nodes = self.nodes.clone();
         let api = self.engine.as_ref().map(|e| e.api.clone());
         let net = NetOpts::from(&self.settings);
-        let (mut threads, timeout) = (self.settings.ping_threads as usize, self.settings.ping_timeout_ms);
-        if api.is_some() {
-            threads = threads.min(4); // through the live tunnel: gently
-        }
+        let timeout = self.settings.ping_timeout_ms;
+        let threads = (self.settings.ping_threads as usize).clamp(1, 96).min(queue.len());
         log!("ping: {} servers, {} threads, {}", self.nodes.len(), threads, if api.is_some() { "via tunnel" } else { "test core" });
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
@@ -892,32 +901,12 @@ impl App {
                     }
                 }
             };
-            let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let (queue, keys) = (Arc::new(queue), Arc::new(keys));
-            let workers: Vec<_> = (0..threads.clamp(1, 32))
-                .map(|_| {
-                    let (api, queue, keys, next, tx, ctx, cancel) = (
-                        api.clone(), queue.clone(), keys.clone(), next.clone(), tx.clone(), ctx.clone(), cancel.clone(),
-                    );
-                    std::thread::spawn(move || loop {
-                        if cancel.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let k = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&i) = queue.get(k) else { break };
-                        let d = api.delay(i, timeout);
-                        if cancel.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let _ = tx.send(Msg::Ping(gen, i, keys[i].clone(), d));
-                        // Coalesce: hundreds of results must not mean hundreds of frames.
-                        ctx.request_repaint_after(Duration::from_millis(120));
-                    })
-                })
-                .collect();
-            for w in workers {
-                let _ = w.join();
-            }
+            engine::measure(&queue, threads, &cancel, |i| {
+                let delay = api.delay(i, timeout);
+                if cancel.load(Ordering::Relaxed) { return; }
+                let _ = tx.send(Msg::Ping(gen, i, keys[i].clone(), delay));
+                ctx.request_repaint_after(Duration::from_millis(120));
+            });
             let _ = tx.send(Msg::PingDone(gen));
             ctx.request_repaint();
             // `_headless` dropped here → the test core is killed right away.
