@@ -8,6 +8,8 @@ use serde_json::json;
 #[derive(Deserialize)]
 struct Request {
     body: String,
+    #[serde(default)]
+    prefer: Vec<String>,
     settings: Settings,
     rules_dir: String,
 }
@@ -22,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("No compatible nodes".into());
     }
     let mut net = NetOpts::from(&req.settings);
-    net.mtu = 1500;
+    net.mtu = net.mtu.min(1500);
     net.tun_stack = "gvisor".into();
     net.rules_dir = Some(req.rules_dir);
     let selected = nodes.iter().position(|n| n.key() == req.settings.selected);
@@ -38,11 +40,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         api_secret: String::new(),
         xray_base_port: 0,
         direct_processes: vec![],
-        prefer: vec![],
+        prefer: req.prefer.iter().take(25).filter_map(|key| nodes.iter().position(|n| n.key() == *key)).collect(),
         net,
     };
     let mut config = singbox_config(&nodes, &opts);
     config.as_object_mut().unwrap().remove("experimental");
+    if let Some(groups) = config["outbounds"].as_array_mut() {
+        for group in groups.iter_mut().filter(|g| g["type"] == "urltest") {
+            group["interval"] = json!("3m");
+        }
+    }
     let list: Vec<_> = nodes.iter().map(|n| json!({
         "name": n.name, "country": n.country, "proto": n.proto, "key": n.key(), "host": n.host, "port": n.port
     })).collect();

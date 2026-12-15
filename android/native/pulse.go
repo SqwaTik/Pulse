@@ -5,6 +5,7 @@ package libbox
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	box "github.com/sagernet/sing-box"
@@ -63,12 +64,12 @@ func NewPulseProber(config string) (*PulseProber, error) {
 	return &PulseProber{b, ctx, cancel}, nil
 }
 
-func (p *PulseProber) Delay(tag string) int32 {
+func (p *PulseProber) Delay(tag string, timeout int32) int32 {
 	outbound, ok := p.instance.Outbound().Outbound(tag)
 	if !ok {
 		return -1
 	}
-	ctx, cancel := context.WithTimeout(p.ctx, 3*time.Second)
+	ctx, cancel := context.WithTimeout(p.ctx, time.Duration(timeout)*time.Millisecond)
 	defer cancel()
 	ms, err := urltest.URLTest(ctx, "https://www.gstatic.com/generate_204", outbound)
 	if err != nil {
@@ -80,4 +81,24 @@ func (p *PulseProber) Delay(tag string) int32 {
 func (p *PulseProber) Close() {
 	p.cancel()
 	p.instance.Close()
+}
+
+// Check the running selector, including its current automatic choice.
+func (s *CommandServer) PulseCheck(fallback bool) error {
+	instance := s.StartedService.Instance()
+	if instance == nil {
+		return errors.New("inactive")
+	}
+	out, ok := instance.Box().Outbound().Outbound("proxy")
+	if !ok {
+		return errors.New("selector")
+	}
+	target := "https://www.gstatic.com/generate_204"
+	if fallback {
+		target = "https://cp.cloudflare.com/generate_204"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := urltest.URLTest(ctx, target, out)
+	return err
 }

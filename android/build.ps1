@@ -50,7 +50,7 @@ try {
     Copy-Item "$Work/native/x86_64-linux-android/release/examples/pulse-android" lib/x86_64/libpulse.so
     $version = (Select-String -Path "$root/Cargo.toml" -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
     & "$tools/aapt2.exe" compile --dir res -o resources.zip
-    & "$tools/aapt2.exe" link -I $jar --manifest "$PSScriptRoot/AndroidManifest.xml" --version-name $version --version-code 10 --java gen -o raw.apk resources.zip
+    & "$tools/aapt2.exe" link -I $jar --manifest "$PSScriptRoot/AndroidManifest.xml" --version-name $version --version-code 20 --java gen -o raw.apk resources.zip
     $sources = (Get-ChildItem "$PSScriptRoot/src",gen -Recurse -Filter *.java).FullName
     javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$tools/core-lambda-stubs.jar;$jar" -classpath "$Work/classes.jar" -d classes $sources
     jar cf app.jar -C classes .

@@ -47,3 +47,13 @@ into `core/` next to the built exe.
 ## License
 
 Windows and the shared Rust sources use MIT. On Windows, sing-box (GPLv3) and Xray (MPL 2.0) are separate programs distributed with their own licenses. The Android application links libbox and is distributed under [GPL-3.0-or-later](android/COPYING).
+
+## Совместимость с zapret 2 на Windows
+
+Если на одном ПК используются Pulse и zapret 2 с профилем, который читает `lists/ipset-exclude-user.txt`, можно исключить из обработки zapret адреса серверов VPN. В PowerShell укажите каталог zapret.
+
+```powershell
+pulse.exe --zapret-exclude "C:\Tools\zapret"
+```
+
+Команда загружает текущие подписки, разрешает имена серверов через системный DNS и добавляет точные IP в пользовательский список. При изменении создаётся резервная копия рядом с ним. Адреса будут видны в этом файле. Исключения действуют для всего трафика к этим IP, включая другие сайты на общем IP. Устаревшие записи автоматически не удаляются. После смены серверов повторите команду. Если zapret уже запущен, перезапустите его для перечитывания списка.

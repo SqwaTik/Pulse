@@ -40,6 +40,9 @@ final class Profile {
           Settings.Secure.getString(ctx.getContentResolver(), Settings.Secure.ANDROID_ID));
     }
     try {
+      int code = conn.getResponseCode();
+      if (code >= 400)
+        Journal.add(ctx, (subscription ? "Подписка" : "Загрузка") + " · HTTP " + code);
       return read(conn.getInputStream(), subscription ? 2097152 : 16777216);
     } finally {
       conn.disconnect();
@@ -57,6 +60,7 @@ final class Profile {
       Path tmp = Files.write(new File(ctx.getFilesDir(), id + ".tmp").toPath(), bytes);
       Files.move(tmp, file.toPath(), StandardCopyOption.REPLACE_EXISTING);
     } catch (IOException e) {
+      Journal.error(ctx, id, e);
       if (!file.exists()) throw e;
     }
   }
@@ -88,12 +92,14 @@ final class Profile {
             .put("selected", p.getString("selected", ""))
             .put("apps_mode", p.getString("mode", "All"))
             .put("apps", new JSONArray(p.getStringSet("apps", Collections.emptySet())))
+            .put("mtu", p.getInt("mtu", 1500))
             .put("dns", p.getString("dns", "cloudflare"))
             .put("ru_direct", p.getBoolean("ru_direct", false))
             .put("block_ads", p.getBoolean("block_ads", false))
             .put("bypass_lan", p.getBoolean("bypass_lan", true));
     JSONObject request =
         new JSONObject()
+            .put("prefer", new JSONArray(p.getString("prefer", "[]")))
             .put("body", body)
             .put("settings", settings)
             .put("rules_dir", ctx.getFilesDir().toString());

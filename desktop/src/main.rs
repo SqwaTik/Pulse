@@ -7,6 +7,7 @@ mod service;
 mod ui;
 mod update;
 mod mcp;
+mod zapret;
 mod uninstall;
 mod appicons;
 
@@ -382,14 +383,24 @@ impl App {
             return;
         }
         self.settings_mtime.set(m);
-        let new = load_settings();
+        let Ok(new) = mcp::read_settings() else { return };
+        let selection_changed = new.selected != self.settings.selected || new.auto_server != self.settings.auto_server;
         let subs_changed = new.sub_url != self.settings.sub_url || new.extra_subs != self.settings.extra_subs;
         log!("settings.json changed outside the app — reloaded");
         self.settings = new;
         self.notice = Some(("Настройки изменены извне — применяем".into(), Instant::now()));
-        if subs_changed && !self.settings.sub_url.is_empty() {
+        if subs_changed && self.settings.sub_url.is_empty() {
+            self.remove_subscription();
+        } else if subs_changed {
+            self.url_input = self.settings.sub_url.clone();
             self.fetching = false;
             self.refresh();
+        } else if selection_changed && self.engine.is_some() {
+            if self.settings.auto_server {
+                self.choose(None);
+            } else if let Some(idx) = self.selected_index() {
+                self.choose(Some(idx));
+            }
         }
     }
 
@@ -1341,6 +1352,13 @@ fn main() -> eframe::Result {
         "--uninstall" => {
             log::init();
             std::process::exit(uninstall::run())
+        }
+        "--zapret-exclude" => {
+            match zapret::sync() {
+                Ok(n) => println!("Pulse: added {n} server IPs"),
+                Err(err) => { eprintln!("Pulse: {err}"); std::process::exit(1); }
+            }
+            return Ok(());
         }
         "--mcp" => {
             mcp::run();

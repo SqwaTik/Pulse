@@ -1,7 +1,7 @@
 package io.sqwatik.pulse;
 
 import android.app.*;
-import android.content.Intent;
+import android.content.*;
 import android.net.*;
 import android.os.*;
 import io.nekohasekai.libbox.*;
@@ -15,12 +15,72 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
   static volatile boolean active;
   static volatile long since;
   static final String STOP = "io.sqwatik.pulse.STOP";
-  static final ExecutorService worker = Executors.newSingleThreadExecutor();
+  static final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
   private CommandServer server;
   private ParcelFileDescriptor tun;
   private ConnectivityManager networks;
   private ConnectivityManager.NetworkCallback monitor;
   private volatile boolean closed;
+  private ScheduledFuture<?> pending;
+  private int failures;
+  private volatile Network currentNetwork;
+  private volatile boolean ready;
+  private final BroadcastReceiver wake =
+      new BroadcastReceiver() {
+        public void onReceive(Context c, Intent intent) {
+          if (ready && !closed) {
+            Journal.add(c, "Выход из сна");
+            schedule(1);
+          }
+        }
+      };
+
+  @Override
+  public void onCreate() {
+    super.onCreate();
+    IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_ON);
+    if (Build.VERSION.SDK_INT >= 33) registerReceiver(wake, filter, Context.RECEIVER_NOT_EXPORTED);
+    else registerReceiver(wake, filter);
+  }
+
+  private synchronized void schedule(long seconds) {
+    if (closed || !ready) return;
+    if (pending != null) pending.cancel(false);
+    pending = worker.schedule(this::check, seconds, TimeUnit.SECONDS);
+  }
+
+  private void check() {
+    if (closed || server == null) return;
+    long start = SystemClock.elapsedRealtime();
+    try {
+      try {
+        server.pulseCheck(false);
+      } catch (Exception e) {
+        if (closed) return;
+        Journal.error(this, "Проверка 1", e);
+        server.pulseCheck(true);
+      }
+      synchronized (this) {
+        if (closed) return;
+        if (since == 0) {
+          since = SystemClock.elapsedRealtime();
+          Journal.add(this, "Маршрут доступен · " + (since - start) + " мс");
+        }
+        failures = 0;
+        status = "Подключено";
+        schedule(Profile.prefs(this).getInt("interval", 60));
+      }
+    } catch (Exception e) {
+      if (closed) return;
+      since = 0;
+      failures++;
+      int delay = Math.min(60, 2 << Math.min(failures - 1, 5));
+      status = "Нет связи · повтор через " + delay + " с";
+      Journal.error(this, "Проверка 2 · попытка " + failures + " · повтор " + delay + " с", e);
+      if (failures == 2 || failures % 5 == 0) server.resetNetwork();
+      schedule(delay);
+    }
+  }
 
   @Override
   public int onStartCommand(Intent intent, int flags, int id) {
@@ -31,6 +91,8 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
     if (active) return START_NOT_STICKY;
     closed = false;
     active = true;
+    failures = 0;
+    Journal.add(this, "Запуск VPN · Android " + Build.VERSION.SDK_INT);
     status = "Подключение…";
     networks = getSystemService(ConnectivityManager.class);
     NotificationManager nm = getSystemService(NotificationManager.class);
@@ -62,10 +124,13 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
             server.startOrReloadService(config, new OverrideOptions());
             if (tun == null) throw new IOException();
             if (!closed) {
-              since = SystemClock.elapsedRealtime();
-              status = "Подключено";
+              Journal.add(this, "TUN открыт · проверка маршрута");
+              ready = true;
+              status = "Проверка сервера…";
+              schedule(0);
             }
           } catch (Exception e) {
+            Journal.error(this, "Запуск VPN", e);
             status = "Ошибка подключения. Проверьте сервер и маршруты";
             android.util.Log.w("Pulse", "VPN startup failed: " + e.getClass().getSimpleName());
             shutdown();
@@ -82,6 +147,7 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
   @Override
   public void onDestroy() {
     shutdown();
+    unregisterReceiver(wake);
     super.onDestroy();
   }
 
@@ -89,6 +155,9 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
   private synchronized void shutdown() {
     if (closed) return;
     closed = true;
+    ready = false;
+    if (pending != null) pending.cancel(false);
+    Journal.add(this, "Остановка VPN");
     since = 0;
     worker.execute(
         () -> {
@@ -96,6 +165,7 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
             try {
               server.closeService();
             } catch (Exception ignored) {
+              Journal.error(this, "Сервис", ignored);
             }
             server.close();
           }
@@ -103,6 +173,7 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
             try {
               tun.close();
             } catch (IOException ignored) {
+              Journal.error(this, "TUN", ignored);
             }
           if (!status.startsWith("Ошибка")) status = "Отключено";
           server = null;
@@ -116,6 +187,8 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
   public int openTun(TunOptions opts) throws Exception {
     if (closed || prepare(this) != null) throw new IOException();
     Builder b = new Builder().setSession("Pulse").setMtu(opts.getMTU());
+    // Inherit metering from the physical network so Data Saver allows push on Wi-Fi.
+    if (Build.VERSION.SDK_INT >= 29) b.setMetered(false);
     RoutePrefixIterator addresses = opts.getInet4Address();
     while (addresses.hasNext()) {
       RoutePrefix p = addresses.next();
@@ -148,18 +221,35 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
           @Override
           public void onLinkPropertiesChanged(Network n, LinkProperties lp) {
             try {
+              if (closed || monitor != this || !n.equals(networks.getActiveNetwork())) return;
+              boolean changed = !n.equals(currentNetwork);
+              currentNetwork = n;
               String name = lp.getInterfaceName();
               java.net.NetworkInterface iface = java.net.NetworkInterface.getByName(name);
               if (iface != null && !closed)
                 listener.updateDefaultInterface(
                     name, iface.getIndex(), networks.isActiveNetworkMetered(), false);
+              if (changed) {
+                Journal.add(Tunnel.this, "Сеть доступна");
+                if (ready) {
+                  since = 0;
+                  status = "Проверка сети…";
+                  schedule(1);
+                }
+              }
             } catch (Exception ignored) {
+              Journal.error(Tunnel.this, "Интерфейс", ignored);
             }
           }
 
           @Override
           public void onLost(Network n) {
-            if (!closed) listener.updateDefaultInterface("", -1, false, false);
+            if (closed || monitor != this || !n.equals(currentNetwork)) return;
+            currentNetwork = null;
+            since = 0;
+            status = "Ожидание сети…";
+            Journal.add(Tunnel.this, status);
+            listener.updateDefaultInterface("", -1, false, false);
           }
         };
     networks.registerDefaultNetworkCallback(monitor);

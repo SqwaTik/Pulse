@@ -104,6 +104,12 @@ fn tools() -> Vec<Value> {
             json!({ "mode": { "type": "string", "enum": ["tun", "proxy"] }, "show": { "type": "boolean" } }),
             &[],
         ),
+        tool("edit_app","Изменить список процессов маршрута",json!({"process":{"type":"string"},"enabled":{"type":"boolean"}}), &["process", "enabled"]),
+        tool("favorite","Изменить избранное по id сервера",json!({"id":{"type":"string"},"enabled":{"type":"boolean"}}), &["id", "enabled"]),
+        tool("select_server","Выбрать id сервера или auto",json!({"id":{"type":"string"}}), &["id"]),
+        tool("list_subscriptions","Список id подписок",json!({}), &[]),
+        tool("add_subscription","Добавить подписку HTTPS",json!({"url":{"type":"string"}}), &["url"]),
+        tool("remove_subscription","Удалить подписку",json!({"id":{"type":"string"}}), &["id"]),
         tool("export_routing", "Маршруты (приложения, RU напрямую, реклама, LAN, DNS) ссылкой pulse://routing/…", json!({}), &[]),
         tool(
             "import_routing",
@@ -116,16 +122,17 @@ fn tools() -> Vec<Value> {
 
 fn call(name: &str, a: &Value) -> Result<String, String> {
     match name {
+        "edit_app" | "favorite" | "select_server" | "list_subscriptions" | "add_subscription" | "remove_subscription" => edit(name,a),
         "status" => status(),
         "logs" => logs(a["source"].as_str().unwrap_or("app"), a["lines"].as_u64().unwrap_or(200) as usize, a["grep"].as_str()),
-        "get_settings" => Ok(pretty(&public_settings(&crate::load_settings()))),
+        "get_settings" => Ok(pretty(&public_settings(&read_settings()?))),
         "set_settings" => set_settings(&a["changes"]),
         "list_servers" => list_servers(a["filter"].as_str()),
         "check_config" => check_config(a["mode"].as_str() == Some("tun"), a["show"].as_bool().unwrap_or(false)),
-        "export_routing" => Ok(Routing::of(&crate::load_settings()).export()),
+        "export_routing" => Ok(Routing::of(&read_settings()?).export()),
         "import_routing" => {
             let r = Routing::import(a["link"].as_str().unwrap_or(""))?;
-            let mut s = crate::load_settings();
+            let mut s = read_settings()?;
             r.apply(&mut s);
             write_settings(&s)?;
             Ok("Маршруты применены".into())
@@ -141,6 +148,9 @@ fn pretty(v: &Value) -> String {
 fn public_settings(s: &Settings) -> Value {
     let mut v = serde_json::to_value(s).unwrap_or_default();
     if let Some(o) = v.as_object_mut() {
+        o.remove("app_paths");
+        o.insert("selected".into(), json!(if s.selected.is_empty() {String::new()} else {opaque(&s.selected)}));
+        o.insert("favorites".into(), json!(s.favorites.iter().map(|k| opaque(k)).collect::<Vec<_>>()));
         let n = s.extra_subs.len() + usize::from(!s.sub_url.is_empty());
         o.insert("sub_url".into(), json!(if s.sub_url.is_empty() { "" } else { "<скрыто>" }));
         o.insert("extra_subs".into(), json!(format!("<скрыто: {} шт.>", s.extra_subs.len())));
@@ -149,20 +159,85 @@ fn public_settings(s: &Settings) -> Value {
     v
 }
 
+fn opaque(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(key.as_bytes()))[..24].to_owned()
+}
+
+pub(crate) fn read_settings() -> Result<Settings, String> {
+    match std::fs::read(crate::settings_path()) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|_| "Повреждён settings.json".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn edit(name: &str, a: &Value) -> Result<String, String> {
+    let mut s = read_settings()?;
+    let before = serde_json::to_value(&s).unwrap();
+    let id = a["id"].as_str().unwrap_or("");
+    let enabled = || a["enabled"].as_bool().ok_or("Нужен enabled");
+    let mut urls: Vec<_> = std::iter::once(&s.sub_url).chain(&s.extra_subs).filter(|u| !u.is_empty()).cloned().collect();
+    match name {
+        "list_subscriptions" => return Ok(pretty(&json!(urls.iter().map(|u| opaque(u)).collect::<Vec<_>>()))),
+        "add_subscription" | "remove_subscription" => {
+            if name == "add_subscription" {
+                let url = a["url"].as_str().unwrap_or("").trim();
+                if !url.starts_with("https://") || url.len()>8192 || !crate::looks_like_sub(url) || url[8..].starts_with('/') || url.len()==8 || url.contains(char::is_control) {return Err("Нужна HTTPS ссылка".into())}
+                if !urls.iter().any(|u| u==url) {urls.push(url.to_owned());}
+            } else {
+                let i = urls.iter().position(|u| opaque(u)==id).ok_or("Нет подписки")?;
+                urls.remove(i);
+            }
+            let mut it = urls.into_iter();
+            s.sub_url = it.next().unwrap_or_default();
+            s.extra_subs = it.collect();
+            s.folded_subs.clear();
+            if s.sub_url.is_empty() {s.selected.clear(); s.auto_server=true;}
+        }
+        "edit_app" => {
+            let item = a["process"].as_str().unwrap_or("").trim();
+            if !item.to_lowercase().ends_with(".exe") || item.len() <= 4 || item.len()>255 || item.contains(['/', '\\', ':', '*','?']) || item.contains(char::is_control) {return Err("Нужно имя процесса .exe".into())}
+            s.apps.retain(|v| !v.eq_ignore_ascii_case(item));
+            if enabled()? {s.apps.push(item.to_owned());}
+        }
+        "select_server" if id=="auto" => {s.selected.clear(); s.auto_server=true;}
+        "select_server" | "favorite" => {
+            let key = if name=="favorite" && !enabled()? {
+                s.favorites.iter().find(|k| opaque(k)==id).cloned()
+            } else {
+                fetch_all(&s).into_iter().filter_map(|(_,r)| r.ok()).flat_map(|sub| sub.nodes).map(|n| n.key()).find(|k| opaque(k)==id)
+            }.ok_or("Нет сервера")?;
+            if name=="favorite" {
+                s.favorites.retain(|v| v!=&key);
+                if enabled()? {s.favorites.push(key);}
+            } else {s.selected=key; s.auto_server=false;}
+        }
+        _ => return Err("Неизвестная команда".into()),
+    }
+    if before != serde_json::to_value(read_settings()?).unwrap() {return Err("Настройки изменились, повторите".into())}
+    s.sanitize();
+    write_settings(&s)?;
+    log!("mcp: {}", name);
+    Ok("Сохранено".into())
+}
+
 fn write_settings(s: &Settings) -> Result<(), String> {
     let b = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
-    std::fs::write(crate::settings_path(), b).map_err(|e| e.to_string())
+    let path = crate::settings_path();
+    let tmp = path.with_extension(format!("{}.tmp",std::process::id()));
+    std::fs::write(&tmp, b).and_then(|_| std::fs::rename(&tmp,path)).map_err(|e| {let _ = std::fs::remove_file(tmp); e.to_string()})
 }
 
 fn set_settings(changes: &Value) -> Result<String, String> {
     let ch = changes.as_object().ok_or("changes должен быть объектом")?;
-    let s = crate::load_settings();
+    let s = read_settings()?;
     let mut v = serde_json::to_value(&s).map_err(|e| e.to_string())?;
     let obj: &mut Map<String, Value> = v.as_object_mut().ok_or("bad settings")?;
     let mut done = vec![];
     for (k, val) in ch {
-        if matches!(k.as_str(), "sub_url" | "extra_subs" | "subscriptions") {
-            return Err(format!("{k}: подписки меняются только в окне Pulse"));
+        if matches!(k.as_str(), "sub_url" | "extra_subs" | "subscriptions" | "selected" | "favorites" | "app_paths") {
+            return Err(format!("{k}: используйте отдельную команду или окно Pulse"));
         }
         if !obj.contains_key(k) {
             return Err(format!("нет настройки {k}"));
@@ -198,7 +273,7 @@ fn logs(source: &str, n: usize, grep: Option<&str>) -> Result<String, String> {
 }
 
 fn status() -> Result<String, String> {
-    let s = crate::load_settings();
+    let s = read_settings()?;
     let running = engine::processes().iter().filter(|(p, _)| p.eq_ignore_ascii_case("pulse.exe")).count();
     let errors: Vec<String> = logs("app", 400, None)
         .unwrap_or_default()
@@ -220,7 +295,7 @@ fn status() -> Result<String, String> {
     })))
 }
 
-fn fetch_all(s: &Settings) -> Vec<(usize, Result<pulse_core::Subscription, String>)> {
+pub(crate) fn fetch_all(s: &Settings) -> Vec<(usize, Result<pulse_core::Subscription, String>)> {
     let hwid = engine::hwid();
     let urls: Vec<String> = std::iter::once(s.sub_url.clone()).chain(s.extra_subs.iter().cloned()).filter(|u| !u.is_empty()).collect();
     std::thread::scope(|sc| {
@@ -230,7 +305,7 @@ fn fetch_all(s: &Settings) -> Vec<(usize, Result<pulse_core::Subscription, Strin
 }
 
 fn list_servers(filter: Option<&str>) -> Result<String, String> {
-    let s = crate::load_settings();
+    let s = read_settings()?;
     if s.sub_url.is_empty() {
         return Err("Подписка не добавлена".into());
     }
@@ -244,7 +319,7 @@ fn list_servers(filter: Option<&str>) -> Result<String, String> {
                 for n in sub.nodes {
                     let hay = format!("{} {} {}", n.name, n.country, n.proto).to_lowercase();
                     if q.is_empty() || hay.contains(&q) {
-                        out.push(json!({ "index": i, "subscription": title, "name": n.name, "country": n.country,
+                        out.push(json!({ "id": opaque(&n.key()), "index": i, "subscription": title, "name": n.name, "country": n.country,
                             "proto": n.proto, "lte": crate::ui::is_lte(&n.name), "favorite": s.favorites.contains(&n.key()) }));
                     }
                     i += 1;
@@ -258,14 +333,14 @@ fn list_servers(filter: Option<&str>) -> Result<String, String> {
 
 /// Mask addresses and credentials anywhere in a core config.
 fn mask(v: &mut Value) {
-    const SECRET: [&str; 12] = [
+    const SECRET: [&str; 18] = [
         "server", "uuid", "password", "private_key", "public_key", "short_id", "pre_shared_key",
-        "auth_str", "address", "id", "username", "obfs_password",
+        "auth_str", "address", "id", "username", "obfs_password", "server_name","path","host","headers","token","auth",
     ];
     match v {
         Value::Object(o) => {
             for (k, x) in o.iter_mut() {
-                if SECRET.contains(&k.as_str()) && (x.is_string() || x.is_array()) {
+                if SECRET.contains(&k.as_str()) {
                     *x = json!("***");
                 } else {
                     mask(x);
@@ -278,7 +353,7 @@ fn mask(v: &mut Value) {
 }
 
 fn check_config(tun: bool, show: bool) -> Result<String, String> {
-    let s = crate::load_settings();
+    let s = read_settings()?;
     let nodes: Vec<pulse_core::Node> = fetch_all(&s).into_iter().filter_map(|(_, r)| r.ok()).flat_map(|x| x.nodes).collect();
     if nodes.is_empty() {
         return Err("Нет серверов (подписка не загрузилась)".into());

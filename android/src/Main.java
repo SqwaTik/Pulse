@@ -66,6 +66,19 @@ public final class Main extends Activity {
     b.setTextSize(14);
     b.setTextColor(TEXT);
     b.setBackground(background(PANEL));
+    b.setOnTouchListener(
+        (v, e) -> {
+          boolean down = e.getActionMasked() == MotionEvent.ACTION_DOWN;
+          if (down
+              || e.getActionMasked() == MotionEvent.ACTION_UP
+              || e.getActionMasked() == MotionEvent.ACTION_CANCEL)
+            v.animate()
+                .scaleX(down ? .966f : 1f)
+                .scaleY(down ? .966f : 1f)
+                .setDuration(down ? 90 : 180)
+                .start();
+          return false;
+        });
     b.setOnClickListener(v -> onClick.run());
     return b;
   }
@@ -149,7 +162,7 @@ public final class Main extends Activity {
                 seconds / 3600,
                 seconds / 60 % 60,
                 seconds % 60)
-            : busy ? "ПОДКЛЮЧЕНИЕ…" : status.startsWith("Ошибка") ? "ОШИБКА" : "НЕ ПОДКЛЮЧЕНО";
+            : busy ? status : status.startsWith("Ошибка") ? "ОШИБКА" : "НЕ ПОДКЛЮЧЕНО";
     state.setText("●   " + label);
     if (!status.equals(lastStatus)) {
       lastStatus = status;
@@ -163,6 +176,8 @@ public final class Main extends Activity {
       connect.setBackground(background(busy ? 0xff1b1b20 : LIGHT));
       connect.setAlpha(.7f);
       connect.animate().alpha(1).setDuration(180).start();
+      enter(state);
+      enter(serverName);
       updateBackground(live);
     }
     long rx = android.net.TrafficStats.getUidRxBytes(android.os.Process.myUid());
@@ -192,12 +207,25 @@ public final class Main extends Activity {
     light.setGradientType(GradientDrawable.RADIAL_GRADIENT);
     light.setGradientCenter(.5f, .39f);
     light.setGradientRadius(dp(340));
+    android.graphics.drawable.Drawable glow = light;
+    if (lastGlow != null) {
+      android.graphics.drawable.TransitionDrawable fade =
+          new android.graphics.drawable.TransitionDrawable(
+              new android.graphics.drawable.Drawable[] {lastGlow, light});
+      fade.setCrossFadeEnabled(true);
+      glow = fade;
+    }
+    lastGlow = light;
     root.setBackground(
         new android.graphics.drawable.LayerDrawable(
             new android.graphics.drawable.Drawable[] {
-              new android.graphics.drawable.ColorDrawable(BG), wallpaper, light
+              new android.graphics.drawable.ColorDrawable(BG), wallpaper, glow
             }));
+    if (glow instanceof android.graphics.drawable.TransitionDrawable)
+      ((android.graphics.drawable.TransitionDrawable) glow).startTransition(420);
   }
+
+  GradientDrawable lastGlow;
 
   void summary() {
     String selected = prefs.getString("selected", "");
@@ -306,8 +334,8 @@ public final class Main extends Activity {
     gear.setScaleType(ImageView.ScaleType.FIT_CENTER);
     gear.setPadding(dp(12), dp(12), dp(12), dp(12));
     gear.setBackgroundColor(Color.TRANSPARENT);
-    gear.setContentDescription("Маршруты");
-    gear.setOnClickListener(v -> routing());
+    gear.setContentDescription("Настройки");
+    gear.setOnClickListener(v -> settings());
     bar.addView(gear, dp(48), dp(48));
     add(root, bar, 56, 4);
     ScrollView scroll = new ScrollView(this);
@@ -360,7 +388,11 @@ public final class Main extends Activity {
     add(card, subTitle, 26, 0);
     title = text("", 13, MUTED);
     add(card, title, 26, 2);
-    add(home, card, 80, 0);
+    LinearLayout subRow = new LinearLayout(this);
+    subRow.addView(card, new LinearLayout.LayoutParams(0, -1, 1));
+    subRow.addView(new Space(this), dp(8), 1);
+    subRow.addView(button("Обновить", this::refresh), dp(100), -1);
+    add(home, subRow, 80, 0);
     home.addView(new Space(this), 1, dp(22));
     ping = button("Пинг", this::probe);
     summary();
@@ -375,6 +407,219 @@ public final class Main extends Activity {
                     - dp(29))
                 / 2);
     if (pad > 0 && connect.getPaddingLeft() != pad) connect.setPadding(pad, 0, pad, 0);
+  }
+
+  void enter(View v) {
+    v.setTranslationY(dp(14));
+    v.setAlpha(0f);
+    v.animate()
+        .translationY(0)
+        .alpha(1)
+        .setDuration(260)
+        .setInterpolator(new android.view.animation.DecelerateInterpolator())
+        .start();
+  }
+
+  void refresh() {
+    String url = prefs.getString("url", "");
+    if (url.startsWith("https://")) load(url, true);
+    else subscription();
+  }
+
+  void setting(LinearLayout panel, String label, Runnable action) {
+    Button item = button(label, action);
+    item.setGravity(Gravity.CENTER_VERTICAL);
+    item.setPadding(dp(16), 0, dp(16), 0);
+    item.setCompoundDrawables(null, null, icon(R.drawable.chevron, 16, MUTED), null);
+    add(panel, item, 54, 6);
+  }
+
+  void option(LinearLayout panel, String label, String key, int fallback, int... values) {
+    String[] choices = new String[values.length];
+    for (int i = 0; i < values.length; i++) choices[i] = String.valueOf(values[i]);
+    setting(panel, label + "   ·   " + prefs.getInt(key, fallback), () -> {});
+    Button item = (Button) panel.getChildAt(panel.getChildCount() - 1);
+    item.setOnClickListener(
+        v ->
+            new AlertDialog.Builder(this)
+                .setTitle(label)
+                .setItems(
+                    choices,
+                    (d, i) -> {
+                      prefs.edit().putInt(key, values[i]).apply();
+                      item.setText(label + "   ·   " + values[i]);
+                      changed();
+                    })
+                .show());
+  }
+
+  void appInfo(String pkg) {
+    try {
+      startActivity(
+          new Intent(
+              android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+              android.net.Uri.parse("package:" + pkg)));
+    } catch (Exception e) {
+      note("Настройки приложения недоступны");
+    }
+  }
+
+  void settings() {
+    Dialog dialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar);
+    ScrollView scroll = new ScrollView(this);
+    scroll.setBackgroundColor(BG);
+    scroll.setOnApplyWindowInsetsListener(
+        (v, i) -> {
+          v.setPadding(
+              dp(18),
+              i.getSystemWindowInsetTop() + dp(8),
+              dp(18),
+              i.getSystemWindowInsetBottom() + dp(20));
+          return i;
+        });
+    LinearLayout panel = column();
+    scroll.addView(panel);
+    Button back = button("‹   Настройки", dialog::dismiss);
+    back.setBackgroundColor(Color.TRANSPARENT);
+    back.setTextSize(21);
+    back.setGravity(Gravity.CENTER_VERTICAL);
+    add(panel, back, 52, 0);
+    add(panel, text("ПОДКЛЮЧЕНИЕ", 12, GREEN), 28, 16);
+    setting(panel, "Маршруты, приложения и DNS", this::routing);
+    option(panel, "MTU", "mtu", 1500, 1280, 1360, 1400, 1420, 1500);
+    option(panel, "Тайм-аут пинга, мс", "timeout", 3000, 1000, 2000, 3000, 5000);
+    option(panel, "Проверка VPN, с", "interval", 60, 30, 60, 120, 300);
+    add(panel, text("ОБНОВЛЕНИЯ", 12, GREEN), 28, 18);
+    setting(panel, "Обновить подписку", this::refresh);
+    setting(panel, "Изменить подписку", this::subscription);
+    setting(panel, "Обновить Pulse   ·   " + version(), this::updateApp);
+    add(panel, text("ДИАГНОСТИКА", 12, GREEN), 28, 18);
+    setting(panel, "Журнал подключения", this::journal);
+    setting(panel, "Фоновая работа приложений", () -> picker(null));
+    dialog.setContentView(scroll);
+    dialog.show();
+    enter(panel);
+  }
+
+  void backgroundHelp(String pkg, String label) {
+    String mode = prefs.getString("mode", "All");
+    boolean listed = prefs.getStringSet("apps", Collections.emptySet()).contains(pkg);
+    boolean vpn = mode.equals("All") || (mode.equals("Only") == listed);
+    boolean data =
+        getSystemService(android.net.ConnectivityManager.class).getRestrictBackgroundStatus()
+            == android.net.ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED;
+    new AlertDialog.Builder(this)
+        .setTitle(label)
+        .setMessage(
+            "Маршрут по настройкам · "
+                + (vpn ? "VPN" : "напрямую")
+                + "\nОграничение трафика Pulse · "
+                + (data ? "да" : "нет")
+                + "\n\n"
+                + "Если сообщения приходят с задержкой, проверьте уведомления, фоновый трафик и"
+                + " расход батареи. После смены маршрута переподключите VPN.")
+        .setPositiveButton("Приложение", (d, i) -> appInfo(pkg))
+        .setNegativeButton("Pulse", (d, i) -> appInfo(getPackageName()))
+        .show();
+  }
+
+  String version() {
+    try {
+      return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+    } catch (Exception e) {
+      return "?";
+    }
+  }
+
+  void updateApp() {
+    note("Проверяю стабильный выпуск…");
+    io.execute(
+        () -> {
+          try {
+            JSONObject rel =
+                new JSONObject(
+                    new String(
+                        Profile.download(
+                            this,
+                            "https://api.github.com/repos/SqwaTik/Pulse/releases/latest",
+                            false),
+                        StandardCharsets.UTF_8));
+            String tag = rel.getString("tag_name");
+            if (!tag.matches("v[0-9]+[.][0-9]+[.][0-9]+") || rel.optBoolean("prerelease"))
+              throw new java.io.IOException();
+            String[] parts = tag.substring(1).split("[.]"), installed = version().split("[.]");
+            int cmp = 0;
+            for (int i = 0; i < 3 && cmp == 0; i++)
+              cmp = Integer.compare(Integer.parseInt(parts[i]), Integer.parseInt(installed[i]));
+            if (cmp <= 0) {
+              runOnUiThread(() -> note("Установлена актуальная версия"));
+              return;
+            }
+            JSONArray assets = rel.getJSONArray("assets");
+            boolean found = false;
+            for (int i = 0; i < assets.length(); i++)
+              found |= "Pulse.apk".equals(assets.getJSONObject(i).optString("name"));
+            if (!found) throw new java.io.IOException();
+            runOnUiThread(
+                () -> {
+                  if (!isDestroyed())
+                    new AlertDialog.Builder(this)
+                        .setTitle("Pulse " + tag)
+                        .setMessage("Скачать обновление с GitHub?")
+                        .setPositiveButton(
+                            "Скачать",
+                            (d, i) ->
+                                openWeb(
+                                    "https://github.com/SqwaTik/Pulse/releases/download/"
+                                        + tag
+                                        + "/Pulse.apk"))
+                        .setNegativeButton("Позже", null)
+                        .show();
+                });
+          } catch (Exception e) {
+            Journal.error(this, "Версия", e);
+            runOnUiThread(
+                () -> {
+                  if (!isDestroyed())
+                    new AlertDialog.Builder(this)
+                        .setMessage("Не удалось проверить версию")
+                        .setPositiveButton(
+                            "Открыть GitHub",
+                            (d, i) -> openWeb("https://github.com/SqwaTik/Pulse/releases/latest"))
+                        .show();
+                });
+          }
+        });
+  }
+
+  void openWeb(String url) {
+    try {
+      startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)));
+    } catch (ActivityNotFoundException e) {
+      note("Нет браузера");
+    }
+  }
+
+  void journal() {
+    String log = Journal.read(this);
+    new AlertDialog.Builder(this)
+        .setTitle("Pulse " + version())
+        .setMessage(log.isEmpty() ? "Журнал пуст" : log)
+        .setPositiveButton("Закрыть", null)
+        .setNeutralButton(
+            "Копировать",
+            (d, i) ->
+                getSystemService(android.content.ClipboardManager.class)
+                    .setPrimaryClip(ClipData.newPlainText("Pulse", log)))
+        .setNegativeButton("Очистить", (d, i) -> prefs.edit().remove("journal").apply())
+        .show();
+  }
+
+  boolean starsOnly;
+
+  int latency(int index) {
+    String value = times.getOrDefault(nodes.optJSONObject(index).optString("key"), "");
+    return value.endsWith(" мс") ? Integer.parseInt(value.split(" ")[0]) : Integer.MAX_VALUE;
   }
 
   void choose() {
@@ -408,6 +653,28 @@ public final class Main extends Activity {
     search.setBackground(background(PANEL));
     leading(search, R.drawable.search, 18, MUTED);
     add(panel, search, 48, 12);
+    LinearLayout filters = new LinearLayout(this);
+    Button stars = button(starsOnly ? "★ Избранные" : "☆ Все", () -> {});
+    stars.setOnClickListener(
+        v -> {
+          starsOnly = !starsOnly;
+          stars.setText(starsOnly ? "★ Избранные" : "☆ Все");
+          rebuildRows();
+          enter(list);
+        });
+    Button sort = button(prefs.getBoolean("fast", false) ? "По пингу" : "По имени", () -> {});
+    sort.setOnClickListener(
+        v -> {
+          boolean fast = !prefs.getBoolean("fast", false);
+          prefs.edit().putBoolean("fast", fast).apply();
+          sort.setText(fast ? "По пингу" : "По имени");
+          rebuildRows();
+          enter(list);
+        });
+    filters.addView(stars, new LinearLayout.LayoutParams(0, -1, 1));
+    filters.addView(new Space(this), dp(10), 1);
+    filters.addView(sort, new LinearLayout.LayoutParams(0, -1, 1));
+    add(panel, filters, 46, 10);
     query = "";
     rebuildRows();
     search.addTextChangedListener(
@@ -431,6 +698,7 @@ public final class Main extends Activity {
             String group = nodes.optJSONObject(-index - 2).optString("country");
             if (!expanded.add(group)) expanded.remove(group);
             rebuildRows();
+            enter(list);
             return;
           }
           prefs
@@ -449,6 +717,7 @@ public final class Main extends Activity {
           list = null;
         });
     dialog.show();
+    enter(panel);
   }
 
   void rebuildRows() {
@@ -457,13 +726,25 @@ public final class Main extends Activity {
     byCountry.clear();
     for (int i = 0; i < nodes.length(); i++) {
       JSONObject n = nodes.optJSONObject(i);
+      if (starsOnly
+          && !prefs.getStringSet("stars", Collections.emptySet()).contains(n.optString("key")))
+        continue;
       String country = n.optString("country");
       if (!(n.optString("name") + " " + country + " " + n.optString("proto"))
           .toLowerCase(Locale.ROOT)
           .contains(query)) continue;
       byCountry.computeIfAbsent(country, k -> new ArrayList<>()).add(i);
     }
-    for (Map.Entry<String, List<Integer>> e : byCountry.entrySet()) {
+    boolean fast = prefs.getBoolean("fast", false);
+    Comparator<Integer> order =
+        fast
+            ? Comparator.comparingInt(this::latency)
+            : Comparator.comparing(
+                i -> nodes.optJSONObject(i).optString("name"), String.CASE_INSENSITIVE_ORDER);
+    List<Map.Entry<String, List<Integer>>> groups = new ArrayList<>(byCountry.entrySet());
+    for (List<Integer> group : byCountry.values()) group.sort(order);
+    groups.sort((a, b) -> order.compare(a.getValue().get(0), b.getValue().get(0)));
+    for (Map.Entry<String, List<Integer>> e : groups) {
       List<Integer> group = e.getValue();
       if (group.size() > 1 && !e.getKey().isEmpty() && query.isEmpty()) {
         shownNodes.add(-group.get(0) - 2);
@@ -494,7 +775,15 @@ public final class Main extends Activity {
           String key = i == 0 ? "" : n.optString("key");
           boolean group = shownNodes.get(i) < -1;
           boolean selected = !group && key.equals(prefs.getString("selected", ""));
-          LinearLayout row = new LinearLayout(Main.this);
+          LinearLayout row = old == null ? new LinearLayout(Main.this) : (LinearLayout) old;
+          if (old == null) {
+            row.addView(text("", 16, TEXT), new LinearLayout.LayoutParams(0, -2, 1));
+            row.addView(text("", 12, MUTED));
+            TextView star = text("", 23, MUTED);
+            star.setGravity(Gravity.CENTER);
+            row.addView(star, dp(48), dp(48));
+          }
+          row.setBackground(null);
           row.setPadding(dp(12), dp(10), dp(12), dp(10));
           row.setMinimumHeight(dp(60));
           row.setGravity(Gravity.CENTER_VERTICAL);
@@ -503,18 +792,42 @@ public final class Main extends Activity {
           if (group)
             name = new Locale("", n.optString("country")).getDisplayCountry(new Locale("ru"));
           if (name.isEmpty()) name = n.optString("host");
-          TextView label = text((i == 0 ? "" : flag(n)) + name, 16, selected ? GREEN : TEXT);
+          TextView label = (TextView) row.getChildAt(0);
+          label.setText((i == 0 ? "" : flag(n)) + name);
+          label.setTextColor(selected ? GREEN : TEXT);
+          label.setCompoundDrawables(null, null, null, null);
           if (i == 0) leading(label, R.drawable.zap, 18, TEXT);
           label.setMaxLines(2);
           label.setEllipsize(TextUtils.TruncateAt.END);
-          row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+
           String detail = i == 0 ? "" : n.optString("proto") + "   " + times.getOrDefault(key, "");
           if (group)
             detail =
                 byCountry.get(n.optString("country")).size()
                     + (expanded.contains(n.optString("country")) ? "   ⌄" : "   ›");
-          row.addView(text(detail, 12, MUTED));
-          if (selected) row.addView(text("   ✓", 17, GREEN));
+          if (group) {
+            int best = Integer.MAX_VALUE;
+            for (int idx : byCountry.get(n.optString("country")))
+              best = Math.min(best, latency(idx));
+            if (best < Integer.MAX_VALUE) detail = best + " мс   ·   " + detail;
+          }
+          TextView info = (TextView) row.getChildAt(1);
+          info.setText(detail + (selected ? "   ✓" : ""));
+          info.setTextColor(selected ? GREEN : MUTED);
+          TextView star = (TextView) row.getChildAt(2);
+          star.setVisibility(group || i == 0 ? View.GONE : View.VISIBLE);
+          boolean fav = prefs.getStringSet("stars", Collections.emptySet()).contains(key);
+          star.setText(fav ? "★" : "☆");
+          star.setTextColor(fav ? 0xfffbbf24 : MUTED);
+          star.setContentDescription(fav ? "Убрать из избранного" : "В избранное");
+          star.setOnClickListener(
+              v -> {
+                Set<String> keys =
+                    new HashSet<>(prefs.getStringSet("stars", Collections.emptySet()));
+                if (!keys.add(key)) keys.remove(key);
+                prefs.edit().putStringSet("stars", keys).apply();
+                rebuildRows();
+              });
           return row;
         }
       };
@@ -573,11 +886,16 @@ public final class Main extends Activity {
                   if (result.optInt("skipped") > 0)
                     note("Пропущено XHTTP: " + result.optInt("skipped"));
                   servers.notifyDataSetChanged();
-                  if (save) changed();
+                  if (save) {
+                    Journal.add(this, "Подписка · серверов " + nodes.length());
+                    note("Обновлено · " + nodes.length());
+                    changed();
+                  }
                 });
           } catch (Exception e) {
             runOnUiThread(
                 () -> {
+                  Journal.error(this, "Подписка", e);
                   loading = false;
                   summary();
                   note("Не удалось загрузить. Проверьте ссылку и сеть");
@@ -639,7 +957,7 @@ public final class Main extends Activity {
                     CompletableFuture.runAsync(
                         () -> {
                           if (generation != batch) return;
-                          int delay = core.delay("n" + index);
+                          int delay = core.delay("n" + index, prefs.getInt("timeout", 3000));
                           runOnUiThread(
                               () -> {
                                 if (generation != batch) return;
@@ -652,7 +970,20 @@ public final class Main extends Activity {
                                           : "Стоп  ·  "
                                               + (100 - 100 * remaining / tasks.length)
                                               + "%");
-                                  servers.notifyDataSetChanged();
+                                  if (remaining == 0) {
+                                    List<Integer> ok = new ArrayList<>();
+                                    for (int j = 0; j < nodes.length(); j++)
+                                      if (latency(j) < Integer.MAX_VALUE) ok.add(j);
+                                    ok.sort(Comparator.comparingInt(Main.this::latency));
+                                    JSONArray best = new JSONArray();
+                                    for (int j = 0; j < Math.min(25, ok.size()); j++)
+                                      best.put(nodes.optJSONObject(ok.get(j)).optString("key"));
+                                    prefs.edit().putString("prefer", best.toString()).apply();
+                                    Journal.add(
+                                        Main.this,
+                                        "Пинг · доступны " + ok.size() + " из " + nodes.length());
+                                    rebuildRows();
+                                  } else servers.notifyDataSetChanged();
                                   summary();
                                 }
                               });
@@ -669,6 +1000,7 @@ public final class Main extends Activity {
                   if (generation != batch) return;
                   remaining = 0;
                   ping.setText("Пинг");
+                  Journal.error(this, "Пинг", e);
                   note("Не удалось запустить проверку");
                 });
           }
@@ -741,7 +1073,10 @@ public final class Main extends Activity {
   }
 
   void picker(LinearLayout panelParent) {
+    boolean inspect = panelParent == null;
     PackageManager pm = getPackageManager();
+    android.util.LruCache<String, android.graphics.drawable.Drawable> icons =
+        new android.util.LruCache<>(64);
     Set<String> selected = new HashSet<>(prefs.getStringSet("apps", Collections.emptySet()));
     EditText search = new EditText(this);
     search.setHint("Найти приложение");
@@ -783,8 +1118,13 @@ public final class Main extends Activity {
                                 android.R.layout.simple_list_item_multiple_choice, parent, false));
             v.setTextSize(15);
             v.setText(names.get(a.packageName));
-            v.setChecked(selected.contains(a.packageName));
-            android.graphics.drawable.Drawable icon = a.loadIcon(pm);
+            if (inspect) v.setCheckMarkDrawable(null);
+            v.setChecked(!inspect && selected.contains(a.packageName));
+            android.graphics.drawable.Drawable icon = icons.get(a.packageName);
+            if (icon == null) {
+              icon = a.loadIcon(pm);
+              icons.put(a.packageName, icon);
+            }
             icon.setBounds(0, 0, dp(32), dp(32));
             v.setCompoundDrawables(icon, null, null, null);
             v.setCompoundDrawablePadding(dp(12));
@@ -795,6 +1135,10 @@ public final class Main extends Activity {
     choices.setOnItemClickListener(
         (v, row, i, id) -> {
           String pkg = shown.get(i).packageName;
+          if (inspect) {
+            backgroundHelp(pkg, names.get(pkg));
+            return;
+          }
           if (!selected.add(pkg)) selected.remove(pkg);
           adapter.notifyDataSetChanged();
         });
@@ -820,17 +1164,18 @@ public final class Main extends Activity {
         });
     AlertDialog dialog =
         new AlertDialog.Builder(this)
-            .setTitle("Приложения")
+            .setTitle(inspect ? "Фоновая работа" : "Приложения")
             .setView(panel)
             .setPositiveButton(
-                "Сохранить",
+                inspect ? "Закрыть" : "Сохранить",
                 (d, i) -> {
+                  if (inspect) return;
                   prefs.edit().putStringSet("apps", selected).apply();
                   ((Button) panelParent.getChildAt(1))
                       .setText("Выбрать приложения  ·  " + selected.size());
                   changed();
                 })
-            .setNegativeButton("Отмена", null)
+            .setNegativeButton(inspect ? null : "Отмена", null)
             .show();
     dialog.getButton(-1).setEnabled(false);
     io.execute(
