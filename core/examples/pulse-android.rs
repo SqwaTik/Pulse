@@ -9,6 +9,8 @@ use serde_json::json;
 struct Request {
     body: String,
     #[serde(default)]
+    extra: Vec<String>,
+    #[serde(default)]
     prefer: Vec<String>,
     settings: Settings,
     rules_dir: String,
@@ -18,6 +20,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut req: Request = serde_json::from_reader(std::io::stdin().lock())?;
     req.settings.sanitize();
     let mut nodes = parse_body(&req.body);
+    for body in req.extra {
+        nodes.extend(parse_body(&body));
+    }
+    let mut keys = std::collections::HashSet::new();
+    nodes.retain(|n| keys.insert(n.key()));
     let total = nodes.len();
     nodes.retain(|n| usable(n, Platform::Android));
     if nodes.is_empty() {

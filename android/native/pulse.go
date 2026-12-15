@@ -102,3 +102,34 @@ func (s *CommandServer) PulseCheck(fallback bool) error {
 	_, err := urltest.URLTest(ctx, target, out)
 	return err
 }
+
+func (s *CommandServer) PulseSelect(tag string) bool {
+	instance := s.StartedService.Instance()
+	if instance == nil {
+		return false
+	}
+	out, _ := instance.Box().Outbound().Outbound("proxy")
+	selector, ok := out.(interface{ SelectOutbound(string) bool })
+	return ok && selector.SelectOutbound(tag)
+}
+
+func (s *CommandServer) PulseCurrent() string {
+	instance := s.StartedService.Instance()
+	if instance == nil {
+		return ""
+	}
+	tag := "proxy"
+	for tag == "proxy" || tag == "auto" {
+		out, _ := instance.Box().Outbound().Outbound(tag)
+		group, ok := out.(interface{ Now() string })
+		if !ok {
+			return ""
+		}
+		next := group.Now()
+		if next == tag {
+			return ""
+		}
+		tag = next
+	}
+	return tag
+}

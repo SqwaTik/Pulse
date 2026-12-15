@@ -86,12 +86,20 @@ final class Profile {
   }
 
   static JSONObject parse(Context ctx, String body) throws Exception {
+    return parse(ctx, body, new JSONArray(prefs(ctx).getString("extra", "[]")));
+  }
+
+  static JSONObject parse(Context ctx, String body, JSONArray extra) throws Exception {
     SharedPreferences p = prefs(ctx);
+    JSONArray bodies = new JSONArray();
+    for (int i = 0; i < extra.length(); i++) bodies.put(extra.getJSONObject(i).getString("body"));
     JSONObject settings =
         new JSONObject()
             .put("selected", p.getString("selected", ""))
             .put("apps_mode", p.getString("mode", "All"))
             .put("apps", new JSONArray(p.getStringSet("apps", Collections.emptySet())))
+            .put("ipv6", p.getBoolean("ipv6", false))
+            .put("tcp_fast_open", p.getBoolean("tcp_fast_open", false))
             .put("mtu", p.getInt("mtu", 1500))
             .put("dns", p.getString("dns", "cloudflare"))
             .put("ru_direct", p.getBoolean("ru_direct", false))
@@ -100,6 +108,7 @@ final class Profile {
     JSONObject request =
         new JSONObject()
             .put("prefer", new JSONArray(p.getString("prefer", "[]")))
+            .put("extra", bodies)
             .put("body", body)
             .put("settings", settings)
             .put("rules_dir", ctx.getFilesDir().toString());

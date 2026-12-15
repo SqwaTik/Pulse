@@ -1,10 +1,21 @@
 # Pulse for Android
 
 Install `Pulse.apk` on an ARM64 or x86-64 phone running Android 8 or later.
-The target is Android 17 (API 37). Tap the subscription card, paste an HTTPS
-subscription or a server link, then choose a server and approve Android's VPN prompt.
-A single subscription is stored locally. Refresh it by opening the card and tapping
-**Загрузить**. Pulse disables Android backups for its app data.
+The target is Android 17 (API 37). New installations offer notification and VPN
+permissions on first open. Both can be deferred. Reopen this screen under
+**Настройки → Разрешения Pulse**. Granting access does not start the VPN.
+
+Tap the subscription card to manage multiple HTTPS subscriptions and server
+links. **Обновить** refreshes subscriptions and keeps a cached copy if a source
+is unavailable. Android backups are disabled for app data.
+
+## Updates
+
+The app and JobScheduler share a 30-minute update check interval. Android may
+defer background jobs. The latest stable GitHub release must contain Pulse.apk
+with a SHA-256 digest. For a new build under an existing tag, include a line
+such as `Android build: 21` matching versionCode in the release notes.
+Build 20 needs a manual upgrade because it only compares version names.
 
 ## Routing
 

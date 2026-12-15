@@ -13,6 +13,15 @@ import java.util.concurrent.*;
 public final class Tunnel extends VpnService implements PlatformInterface, CommandServerHandler {
   static volatile String status = "Отключено";
   static volatile boolean active;
+  static volatile String actual = "";
+  static final String SELECT = "io.sqwatik.pulse.SELECT";
+  private final Map<String, String> tags = new HashMap<>();
+  private final Map<String, String> names = new HashMap<>();
+
+  private void updateActual() {
+    actual = names.getOrDefault(server.pulseCurrent(), "");
+  }
+
   static volatile long since;
   static final String STOP = "io.sqwatik.pulse.STOP";
   static final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
@@ -66,6 +75,7 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
           since = SystemClock.elapsedRealtime();
           Journal.add(this, "Маршрут доступен · " + (since - start) + " мс");
         }
+        updateActual();
         failures = 0;
         status = "Подключено";
         schedule(Profile.prefs(this).getInt("interval", 60));
@@ -88,6 +98,35 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
       shutdown();
       return START_NOT_STICKY;
     }
+    if (intent != null && SELECT.equals(intent.getAction())) {
+      if (active && !closed)
+        worker.execute(
+            () -> {
+              if (!ready || closed) return;
+              String key = Profile.prefs(this).getString("selected", "");
+              String tag = key.isEmpty() ? "auto" : tags.get(key);
+              if (tag != null && server.pulseSelect(tag)) {
+                actual = "";
+                since = 0;
+                failures = 0;
+                status = "Смена сервера…";
+                Journal.add(this, status);
+                schedule(0);
+              } else {
+                Journal.add(this, "Сервер вне активного профиля");
+                new Handler(Looper.getMainLooper())
+                    .post(
+                        () ->
+                            android.widget.Toast.makeText(
+                                    this,
+                                    "Для нового профиля переподключите VPN",
+                                    android.widget.Toast.LENGTH_LONG)
+                                .show());
+              }
+            });
+      else if (!active) stopSelf(id);
+      return START_NOT_STICKY;
+    }
     if (active) return START_NOT_STICKY;
     closed = false;
     active = true;
@@ -102,7 +141,17 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
         1,
         new android.app.Notification.Builder(this, "vpn")
             .setContentTitle("Pulse VPN")
-            .setSmallIcon(R.drawable.pulse)
+            .setSmallIcon(R.drawable.status_pulse)
+            .addAction(
+                new android.app.Notification.Action.Builder(
+                        (android.graphics.drawable.Icon) null,
+                        "Отключить",
+                        PendingIntent.getService(
+                            this,
+                            1,
+                            new Intent(this, Tunnel.class).setAction(STOP),
+                            PendingIntent.FLAG_IMMUTABLE))
+                    .build())
             .setContentIntent(
                 PendingIntent.getActivity(
                     this, 0, new Intent(this, Main.class), PendingIntent.FLAG_IMMUTABLE))
@@ -111,7 +160,16 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
     worker.execute(
         () -> {
           try {
-            String config = Profile.current(this).getJSONObject("config").toString();
+            org.json.JSONObject profile = Profile.current(this);
+            org.json.JSONArray nodes = profile.getJSONArray("nodes");
+            tags.clear();
+            names.clear();
+            for (int i = 0; i < nodes.length(); i++) {
+              org.json.JSONObject n = nodes.getJSONObject(i);
+              tags.put(n.getString("key"), "n" + i);
+              names.put("n" + i, n.optString("name"));
+            }
+            String config = profile.getJSONObject("config").toString();
             if (closed) return;
             SetupOptions opts = new SetupOptions();
             opts.setBasePath(getFilesDir().toString());
@@ -180,6 +238,7 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
           tun = null;
           stopForeground(STOP_FOREGROUND_REMOVE);
           stopSelf();
+          actual = "";
           active = false;
         });
   }
@@ -195,6 +254,14 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
       b.addAddress(p.address(), p.prefix());
     }
     b.addRoute("0.0.0.0", 0).addDnsServer(opts.getDNSServerAddress().getValue());
+    RoutePrefixIterator v6 = opts.getInet6Address();
+    if (v6.hasNext()) {
+      while (v6.hasNext()) {
+        RoutePrefix p = v6.next();
+        b.addAddress(p.address(), p.prefix());
+      }
+      b.addRoute("::", 0);
+    }
     StringIterator allowed = opts.getIncludePackage(), bypass = opts.getExcludePackage();
     if (allowed.hasNext()) {
       while (allowed.hasNext()) b.addAllowedApplication(allowed.next());
