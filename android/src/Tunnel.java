@@ -13,13 +13,222 @@ import java.util.concurrent.*;
 public final class Tunnel extends VpnService implements PlatformInterface, CommandServerHandler {
   static volatile String status = "Отключено";
   static volatile boolean active;
-  static volatile String actual = "";
+
+  /** Name and key of the server in use. */
+  static volatile String actual = "", actualKey = "";
+
   static final String SELECT = "io.sqwatik.pulse.SELECT";
   private final Map<String, String> tags = new HashMap<>();
   private final Map<String, String> names = new HashMap<>();
+  private static final long LIGHT = 10 * 60 * 1000L;
+  private List<String> keys = new ArrayList<>();
+  private String config = "";
+  private volatile boolean searching;
+  private int moves;
+
+  /** Full checks in a row that did not help. */
+  private int searches;
+
+  /** A full check was started and has not finished. */
+  private boolean unfinished;
+
+  private long lastSearch;
+  private volatile long lastLight;
+  private ScheduledFuture<?> watcher;
+  private long[] counters;
+  private boolean suspect;
+  private long lastSuspect;
 
   private void updateActual() {
-    actual = names.getOrDefault(server.pulseCurrent(), "");
+    String tag = server.pulseCurrent();
+    actual = names.getOrDefault(tag, "");
+    actualKey = tag.isEmpty() ? "" : keys.get(Integer.parseInt(tag.substring(1)));
+    notifyState(actual.isEmpty() ? "Подключено" : "Подключено · " + actual);
+  }
+
+  private android.app.Notification notification(String text) {
+    return new android.app.Notification.Builder(this, "vpn")
+        .setContentTitle("Pulse VPN")
+        .setContentText(text)
+        .setOnlyAlertOnce(true)
+        .setSmallIcon(R.drawable.status_pulse)
+        .addAction(
+            new android.app.Notification.Action.Builder(
+                    (android.graphics.drawable.Icon) null,
+                    "Отключить",
+                    PendingIntent.getService(
+                        this,
+                        1,
+                        new Intent(this, Tunnel.class).setAction(STOP),
+                        PendingIntent.FLAG_IMMUTABLE))
+                .build())
+        .setContentIntent(
+            PendingIntent.getActivity(
+                this, 0, new Intent(this, Main.class), PendingIntent.FLAG_IMMUTABLE))
+        .setOngoing(true)
+        .build();
+  }
+
+  private String shown = "";
+
+  private void notifyState(String text) {
+    if (closed || text.equals(shown)) return;
+    shown = text;
+    getSystemService(NotificationManager.class).notify(1, notification(text));
+  }
+
+  // Automatic mode. Everything below runs on the worker thread.
+
+  private boolean automatic() {
+    return Profile.prefs(this).getString("selected", "").isEmpty();
+  }
+
+  private void startAuto() {
+    Finder.load(this);
+    moves = searches = 0;
+    actualKey = "";
+    List<String> order = Finder.auto.order(keys, System.currentTimeMillis());
+    if (!order.isEmpty()) use(order.get(0));
+    if (order.isEmpty() || System.currentTimeMillis() - Finder.lastFull > Auto.FULL) search(null);
+  }
+
+  /** Moves the running tunnel to another server and checks it. */
+  private void use(String key) {
+    String tag = tags.get(key);
+    if (tag == null || !server.pulseSelect(tag)) return;
+    actualKey = key;
+    actual = names.getOrDefault(tag, "");
+    Journal.add(this, "Автовыбор · " + actual);
+    if (since == 0) status = "Проверка сервера…";
+    schedule(0);
+  }
+
+  /** Measures servers in the background, all of them when subset is null. */
+  private void search(Collection<String> subset) {
+    if (searching || closed) return;
+    if (Finder.running()) {
+      // A check started from the list is measuring the same servers.
+      if (subset != null) return;
+      Finder.cancel();
+    }
+    searching = true;
+    boolean quick = subset == null && since == 0 && actualKey.isEmpty();
+    lastLight = SystemClock.elapsedRealtime();
+    if (subset == null) {
+      lastSearch = lastLight;
+      unfinished = true;
+    }
+    if (quick) status = "Ищу быстрый сервер…";
+    String profile = config;
+    List<String> all = keys;
+    Finder.queue.execute(
+        () -> {
+          int alive = -1;
+          try {
+            if (!closed)
+              alive =
+                  Finder.scan(
+                      this,
+                      profile,
+                      all,
+                      subset,
+                      quick ? () -> worker.execute(() -> found(false, 0)) : null);
+          } catch (Exception e) {
+            Journal.error(this, "Автовыбор", e);
+          }
+          int result = alive;
+          worker.execute(
+              () -> {
+                if (subset == null && result >= 0) unfinished = false;
+                found(true, result);
+              });
+        });
+  }
+
+  /** Looks at new measurements made outside the tunnel. */
+  static void reconsider() {
+    Tunnel t = running;
+    if (t != null) worker.execute(() -> t.found(false, 0));
+  }
+
+  private static volatile Tunnel running;
+
+  private void found(boolean finished, int alive) {
+    if (finished) searching = false;
+    if (closed || !ready || !automatic()) return;
+    String current = since == 0 && !verified() ? null : actualKey;
+    String best = Finder.auto.better(current, keys, System.currentTimeMillis());
+    if (best != null) {
+      moves = 0;
+      if (!best.equals(actualKey)) use(best);
+      else if (since == 0) schedule(0);
+    } else if (finished && since == 0) {
+      // Nothing better was found: keep trying the current one, the network itself may be down.
+      schedule(alive > 0 ? 0 : 2);
+    }
+  }
+
+  private boolean verified() {
+    return !actualKey.isEmpty() && Finder.auto.delay(actualKey, System.currentTimeMillis()) > 0;
+  }
+
+  /** The current server is silent. Returns true when another one is being tried. */
+  private boolean failover() {
+    if (currentNetwork == null) return false;
+    long now = System.currentTimeMillis();
+    if (!actualKey.isEmpty()) Finder.auto.fail(actualKey, now);
+    List<String> order = Finder.auto.order(keys, now);
+    if (!order.isEmpty() && moves < 4) {
+      moves++;
+      since = 0;
+      status = "Сервер не отвечает, меняю…";
+      use(order.get(0));
+      return true;
+    }
+    // Any server may come back first, so look at all of them again, less often with time.
+    long pause = Math.min(300, 10L << Math.min(searches, 5)) * 1000;
+    if (lastSearch == 0 || SystemClock.elapsedRealtime() - lastSearch > pause) {
+      moves = 0;
+      since = 0;
+      actualKey = "";
+      searches++;
+      search(null);
+      return searching;
+    }
+    return false;
+  }
+
+  /** Every ten minutes with the screen on, looks whether one of the best servers became faster. */
+  private void refine() {
+    if (searching || SystemClock.elapsedRealtime() - lastLight < LIGHT) return;
+    if (!getSystemService(PowerManager.class).isInteractive()) return;
+    List<String> order = Finder.auto.order(keys, System.currentTimeMillis());
+    Set<String> subset = new HashSet<>(order.subList(0, Math.min(10, order.size())));
+    subset.add(actualKey);
+    search(unfinished || order.size() < 3 ? null : subset);
+  }
+
+  /**
+   * Notices a server that stopped answering between the regular checks: requests go out and nothing
+   * comes back. This only asks for a check, so a wrong guess costs one request.
+   */
+  private void watch() {
+    int uid = android.os.Process.myUid();
+    long[] now = {
+      TrafficStats.getUidTxBytes(uid),
+      TrafficStats.getUidRxBytes(uid),
+      TrafficStats.getUidRxPackets(uid)
+    };
+    long[] was = counters;
+    counters = now;
+    if (closed || was == null || since == 0 || searching) return;
+    long[] d = new long[3];
+    for (int i = 0; i < 3; i++) d[i] = now[i] - was[i];
+    long time = SystemClock.elapsedRealtime();
+    if (!Auto.silent(d[0], d[1], d[2]) || time - lastSuspect < 20_000) return;
+    lastSuspect = time;
+    suspect = true;
+    schedule(0);
   }
 
   static volatile long since;
@@ -29,6 +238,7 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
   private ParcelFileDescriptor tun;
   private ConnectivityManager networks;
   private ConnectivityManager.NetworkCallback monitor;
+  private HandlerThread callbacks;
   private volatile boolean closed;
   private ScheduledFuture<?> pending;
   private int failures;
@@ -60,12 +270,18 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
 
   private void check() {
     if (closed || server == null) return;
+    // The first scan reports itself as soon as there is a server to use.
+    if (searching && automatic() && actualKey.isEmpty()) return;
     long start = SystemClock.elapsedRealtime();
+    boolean doubted = suspect;
+    suspect = false;
     try {
       try {
         server.pulseCheck(false);
       } catch (Exception e) {
         if (closed) return;
+        // Silent traffic already was the first sign, so a second address is not worth the wait.
+        if (doubted && automatic()) throw e;
         Journal.error(this, "Проверка 1", e);
         server.pulseCheck(true);
       }
@@ -77,15 +293,28 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
         }
         updateActual();
         failures = 0;
+        moves = searches = 0;
         status = "Подключено";
+        if (automatic()) refine();
         schedule(Profile.prefs(this).getInt("interval", 60));
       }
     } catch (Exception e) {
       if (closed) return;
       since = 0;
+      if (currentNetwork == null) {
+        // Not the server's fault; the network callback wakes this up earlier.
+        status = "Ожидание сети…";
+        schedule(30);
+        return;
+      }
       failures++;
-      int delay = Math.min(60, 2 << Math.min(failures - 1, 5));
+      if (automatic() && failover()) {
+        Journal.error(this, "Сервер не отвечает", e);
+        return;
+      }
+      int delay = Math.min(automatic() ? 30 : 60, 2 << Math.min(failures - 1, 5));
       status = "Нет связи · повтор через " + delay + " с";
+      notifyState("Нет связи");
       Journal.error(this, "Проверка 2 · попытка " + failures + " · повтор " + delay + " с", e);
       if (failures == 2 || failures % 5 == 0) server.resetNetwork();
       schedule(delay);
@@ -107,11 +336,13 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
               String tag = key.isEmpty() ? "auto" : tags.get(key);
               if (tag != null && server.pulseSelect(tag)) {
                 actual = "";
+                actualKey = key;
                 since = 0;
                 failures = 0;
                 status = "Смена сервера…";
                 Journal.add(this, status);
-                schedule(0);
+                if (key.isEmpty()) startAuto();
+                else schedule(0);
               } else {
                 Journal.add(this, "Сервер вне активного профиля");
                 new Handler(Looper.getMainLooper())
@@ -137,26 +368,8 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
     NotificationManager nm = getSystemService(NotificationManager.class);
     nm.createNotificationChannel(
         new NotificationChannel("vpn", "VPN", NotificationManager.IMPORTANCE_LOW));
-    startForeground(
-        1,
-        new android.app.Notification.Builder(this, "vpn")
-            .setContentTitle("Pulse VPN")
-            .setSmallIcon(R.drawable.status_pulse)
-            .addAction(
-                new android.app.Notification.Action.Builder(
-                        (android.graphics.drawable.Icon) null,
-                        "Отключить",
-                        PendingIntent.getService(
-                            this,
-                            1,
-                            new Intent(this, Tunnel.class).setAction(STOP),
-                            PendingIntent.FLAG_IMMUTABLE))
-                    .build())
-            .setContentIntent(
-                PendingIntent.getActivity(
-                    this, 0, new Intent(this, Main.class), PendingIntent.FLAG_IMMUTABLE))
-            .setOngoing(true)
-            .build());
+    shown = "Подключение…";
+    startForeground(1, notification(shown));
     worker.execute(
         () -> {
           try {
@@ -164,12 +377,14 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
             org.json.JSONArray nodes = profile.getJSONArray("nodes");
             tags.clear();
             names.clear();
+            keys = Finder.keys(nodes);
+            searching = false;
             for (int i = 0; i < nodes.length(); i++) {
               org.json.JSONObject n = nodes.getJSONObject(i);
-              tags.put(n.getString("key"), "n" + i);
+              tags.putIfAbsent(n.getString("key"), "n" + i);
               names.put("n" + i, n.optString("name"));
             }
-            String config = profile.getJSONObject("config").toString();
+            config = profile.getJSONObject("config").toString();
             if (closed) return;
             SetupOptions opts = new SetupOptions();
             opts.setBasePath(getFilesDir().toString());
@@ -184,8 +399,12 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
             if (!closed) {
               Journal.add(this, "TUN открыт · проверка маршрута");
               ready = true;
+              running = this;
+              counters = null;
+              watcher = worker.scheduleWithFixedDelay(this::watch, 3, 3, TimeUnit.SECONDS);
               status = "Проверка сервера…";
-              schedule(0);
+              if (automatic()) startAuto();
+              else schedule(0);
             }
           } catch (Exception e) {
             Journal.error(this, "Запуск VPN", e);
@@ -214,7 +433,10 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
     if (closed) return;
     closed = true;
     ready = false;
+    running = null;
     if (pending != null) pending.cancel(false);
+    if (watcher != null) watcher.cancel(false);
+    if (searching) Finder.cancel();
     Journal.add(this, "Остановка VPN");
     since = 0;
     worker.execute(
@@ -238,7 +460,7 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
           tun = null;
           stopForeground(STOP_FOREGROUND_REMOVE);
           stopSelf();
-          actual = "";
+          actual = actualKey = "";
           active = false;
         });
   }
@@ -288,19 +510,21 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
           @Override
           public void onLinkPropertiesChanged(Network n, LinkProperties lp) {
             try {
-              if (closed || monitor != this || !n.equals(networks.getActiveNetwork())) return;
+              if (closed || monitor != this) return;
               boolean changed = !n.equals(currentNetwork);
               currentNetwork = n;
               String name = lp.getInterfaceName();
               java.net.NetworkInterface iface = java.net.NetworkInterface.getByName(name);
               if (iface != null && !closed)
-                listener.updateDefaultInterface(
-                    name, iface.getIndex(), networks.isActiveNetworkMetered(), false);
+                listener.updateDefaultInterface(name, iface.getIndex(), metered(n), false);
               if (changed) {
                 Journal.add(Tunnel.this, "Сеть доступна");
+                failures = moves = searches = 0;
                 if (ready) {
                   since = 0;
                   status = "Проверка сети…";
+                  // Another network may prefer another server.
+                  lastLight = lastSearch = 0;
                   schedule(1);
                 }
               }
@@ -313,17 +537,38 @@ public final class Tunnel extends VpnService implements PlatformInterface, Comma
           public void onLost(Network n) {
             if (closed || monitor != this || !n.equals(currentNetwork)) return;
             currentNetwork = null;
+            Finder.cancel();
             since = 0;
             status = "Ожидание сети…";
             Journal.add(Tunnel.this, status);
             listener.updateDefaultInterface("", -1, false, false);
           }
         };
-    networks.registerDefaultNetworkCallback(monitor);
+    // The default network turns into our own VPN once it is up, so follow the one underneath.
+    NetworkRequest physical =
+        new NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build();
+    callbacks = new HandlerThread("network");
+    callbacks.start();
+    if (Build.VERSION.SDK_INT >= 31)
+      networks.registerBestMatchingNetworkCallback(
+          physical, monitor, new Handler(callbacks.getLooper()));
+    else networks.requestNetwork(physical, monitor, new Handler(callbacks.getLooper()));
+  }
+
+  private boolean metered(Network n) {
+    NetworkCapabilities caps = networks.getNetworkCapabilities(n);
+    return caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
   }
 
   public void closeDefaultInterfaceMonitor(InterfaceUpdateListener listener) {
-    if (monitor != null) networks.unregisterNetworkCallback(monitor);
+    if (monitor != null) {
+      networks.unregisterNetworkCallback(monitor);
+      callbacks.quitSafely();
+    }
     monitor = null;
   }
 
