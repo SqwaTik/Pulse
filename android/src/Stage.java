@@ -69,7 +69,7 @@ final class Stage extends FrameLayout {
     return !layers.isEmpty();
   }
 
-  /** Opens a full-screen page: slides in from the right by 16 dp and fades, like on the desktop. */
+  /** Opens a full-screen page: slides in from the right while the one below moves aside. */
   Layer page(View content, Runnable onClose) {
     return open(new Layer(content, false, onClose));
   }
@@ -168,8 +168,17 @@ final class Stage extends FrameLayout {
     final View content;
     private final boolean sheet;
     private final Runnable onClose;
+    private final int slop = ViewConfiguration.get(activity).getScaledTouchSlop();
     private boolean closing;
     boolean locked;
+
+    /** Scrolling part and handle of a sheet, which can be pulled down with a finger. */
+    private ScrollView scroll;
+
+    private View grip;
+    private VelocityTracker speed;
+    private float downX, downY, base;
+    private boolean pullable, pulling;
 
     Layer(View content, boolean sheet, Runnable onClose) {
       super(activity);
@@ -218,20 +227,38 @@ final class Stage extends FrameLayout {
     void show() {
       View under = below(this);
       if (sheet) {
-        View scrim = getChildAt(0);
-        scrim.setAlpha(0);
-        scrim.animate().alpha(1).setDuration(MED).start();
-        content.setTranslationY(dp(48));
-        content.setAlpha(0);
-        content.animate().translationY(0).alpha(1).setDuration(MED).setInterpolator(EASE).start();
+        getChildAt(0).setAlpha(0);
+        content.setVisibility(INVISIBLE);
+        // The height is known only after the first layout.
+        getViewTreeObserver()
+            .addOnPreDrawListener(
+                new ViewTreeObserver.OnPreDrawListener() {
+                  @Override
+                  public boolean onPreDraw() {
+                    getViewTreeObserver().removeOnPreDrawListener(this);
+                    content.setVisibility(VISIBLE);
+                    if (closing) return true;
+                    content.setTranslationY(content.getHeight());
+                    settle(SLIDE);
+                    return true;
+                  }
+                });
         return;
       }
+      if (under != null)
+        under
+            .animate()
+            .translationX(-dp(36))
+            .setDuration(SLIDE)
+            .setInterpolator(EASE)
+            .withLayer()
+            .start();
       setAlpha(0);
-      setTranslationX(dp(16));
+      setTranslationX(dp(72));
       animate()
           .alpha(1)
           .translationX(0)
-          .setDuration(MED)
+          .setDuration(SLIDE)
           .setInterpolator(EASE)
           .withLayer()
           .withEndAction(
@@ -242,7 +269,111 @@ final class Stage extends FrameLayout {
           .start();
     }
 
+    /** Brings the sheet back to its place from wherever the finger left it. */
+    private void settle(int ms) {
+      getChildAt(0).animate().alpha(1).setDuration(ms).setInterpolator(EASE).start();
+      content.animate().translationY(0).setDuration(ms).setInterpolator(EASE).start();
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(MotionEvent e) {
+      if (!sheet || scroll == null) return false;
+      switch (e.getActionMasked()) {
+        case MotionEvent.ACTION_DOWN:
+          downX = e.getX();
+          downY = e.getY();
+          float y = downY - content.getY();
+          boolean text = y >= scroll.getTop() && y < scroll.getBottom();
+          pullable = !text || scroll.getScrollY() == 0;
+          pulling = false;
+          track(e, true);
+          return false;
+        case MotionEvent.ACTION_MOVE:
+          track(e, false);
+          float dy = e.getY() - downY;
+          if (!pullable || Math.abs(dy) <= slop && Math.abs(e.getX() - downX) <= slop) return false;
+          // The first direction decides: scrolling, sideways moves and text selection stay as is.
+          boolean held =
+              e.getEventTime() - e.getDownTime() > ViewConfiguration.getLongPressTimeout()
+                  && downY - content.getY() >= scroll.getTop();
+          pullable = false;
+          if (dy <= Math.abs(e.getX() - downX) || held) return false;
+          pulling = true;
+          content.animate().cancel();
+          getChildAt(0).animate().cancel();
+          base = content.getTranslationY();
+          downY = e.getY();
+          grip.animate().scaleX(1.35f).alpha(1).setDuration(FAST).start();
+          return true;
+        default:
+          return false;
+      }
+    }
+
+    private void track(MotionEvent e, boolean fresh) {
+      if (speed == null) speed = VelocityTracker.obtain();
+      if (fresh) speed.clear();
+      speed.addMovement(e);
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+      if (!pulling) return super.onTouchEvent(e);
+      track(e, false);
+      switch (e.getActionMasked()) {
+        case MotionEvent.ACTION_MOVE:
+          float y = Math.max(0, base + e.getY() - downY);
+          // A sheet that must stay open gives way a little and returns.
+          if (locked) y = dp(56) * (1 - 1 / (1 + y / dp(160)));
+          content.setTranslationY(y);
+          getChildAt(0).setAlpha(1 - Math.min(1, y / Math.max(1, content.getHeight())));
+          break;
+        case MotionEvent.ACTION_POINTER_DOWN:
+        case MotionEvent.ACTION_POINTER_UP:
+          // The first finger leads; when it is lifted the next one takes over from here.
+          int next =
+              e.getActionMasked() == MotionEvent.ACTION_POINTER_UP && e.getActionIndex() == 0
+                  ? 1
+                  : 0;
+          base = content.getTranslationY();
+          downY = e.getY(next);
+          break;
+        case MotionEvent.ACTION_UP:
+          speed.computeCurrentVelocity(1000);
+          float v = speed.getYVelocity(), at = content.getTranslationY();
+          release();
+          boolean far = at > content.getHeight() * .35f && v > -dp(200);
+          if (!locked && (far || v > dp(600) && at > 0)) close(v);
+          else settle(GROUP);
+          break;
+        case MotionEvent.ACTION_CANCEL:
+          release();
+          settle(GROUP);
+          break;
+        default:
+          break;
+      }
+      return true;
+    }
+
+    private void release() {
+      pulling = false;
+      grip.animate().scaleX(1).setDuration(MED).start();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+      super.onDetachedFromWindow();
+      if (speed != null) speed.recycle();
+      speed = null;
+    }
+
     void close() {
+      close(0);
+    }
+
+    /** Closes the layer; a thrown sheet keeps the speed of the finger, in pixels per second. */
+    private void close(float thrown) {
       if (closing) return;
       closing = true;
       keyboard(false, null);
@@ -254,24 +385,35 @@ final class Stage extends FrameLayout {
       if (onClose != null) onClose.run();
       Runnable end = () -> Stage.this.removeView(this);
       if (sheet) {
-        getChildAt(0).animate().alpha(0).setDuration(MED).start();
+        float rest = content.getHeight() - content.getTranslationY();
+        // The curve starts three times faster than its average.
+        int ms = thrown <= 0 ? GROUP : (int) Math.max(PRESS, Math.min(GROUP, 3000 * rest / thrown));
+        getChildAt(0).animate().alpha(0).setDuration(ms).start();
         content
             .animate()
-            .translationY(dp(48))
-            .alpha(0)
-            .setDuration(MED)
+            .translationY(content.getHeight())
+            .setDuration(ms)
             .setInterpolator(EASE)
             .withEndAction(end)
             .start();
-      } else
+      } else {
+        if (under != null)
+          under
+              .animate()
+              .translationX(0)
+              .setDuration(GROUP)
+              .setInterpolator(EASE)
+              .withLayer()
+              .start();
         animate()
             .alpha(0)
-            .translationX(dp(16))
-            .setDuration(MED)
+            .translationX(dp(72))
+            .setDuration(GROUP)
             .setInterpolator(EASE)
             .withLayer()
             .withEndAction(end)
             .start();
+      }
     }
 
     @Override
@@ -294,6 +436,7 @@ final class Stage extends FrameLayout {
   final class Sheet {
     private final LinearLayout panel = column(activity), body = column(activity);
     private final ScrollView scroll;
+    private final View grip = new View(activity);
     private final TextView title;
     private LinearLayout buttons;
     private Layer layer;
@@ -306,7 +449,6 @@ final class Stage extends FrameLayout {
       bg.setCornerRadii(new float[] {r, r, r, r, 0, 0, 0, 0});
       panel.setBackground(bg);
       panel.setClickable(true);
-      View grip = new View(activity);
       grip.setBackground(shape(FOCUS, 0, 2));
       LinearLayout.LayoutParams g = new LinearLayout.LayoutParams(dp(36), dp(4));
       g.gravity = Gravity.CENTER_HORIZONTAL;
@@ -350,6 +492,7 @@ final class Stage extends FrameLayout {
       v.setGravity(Gravity.CENTER_VERTICAL);
       v.setPadding(dp(14), 0, dp(14), 0);
       v.setBackground(box(selected ? SURF_HI : 0x001b1b20, SURF_HI, 0, 10));
+      springy(v);
       v.setSelected(selected);
       v.setOnClickListener(
           x -> {
@@ -411,7 +554,11 @@ final class Stage extends FrameLayout {
     }
 
     Sheet show() {
-      layer = open(new Layer(panel, true, closed));
+      layer = new Layer(panel, true, closed);
+      layer.scroll = scroll;
+      layer.grip = grip;
+      if (field == null) cascade(body, 8, 22);
+      open(layer);
       if (field != null) keyboard(true, field);
       return this;
     }

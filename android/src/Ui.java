@@ -28,7 +28,7 @@ final class Ui {
       GREEN = 0xff34d399,
       AMBER = 0xfffbbf24,
       RED = 0xfff87171;
-  static final int FAST = 120, MED = 200, GROUP = 220, PRESS = 80;
+  static final int FAST = 120, MED = 200, GROUP = 220, SLIDE = 280, PRESS = 80;
   static final TimeInterpolator EASE = t -> 1 - (1 - t) * (1 - t) * (1 - t);
 
   static Typeface regular = Typeface.DEFAULT, semi, bold;
@@ -191,8 +191,56 @@ final class Ui {
     return !ValueAnimator.areAnimatorsEnabled();
   }
 
+  /** Stops the entrance of a view that is about to be reused. */
+  static void settle(View v) {
+    v.animate().cancel();
+    v.animate().setStartDelay(0);
+    v.setTranslationY(0);
+    v.setAlpha(1);
+  }
+
+  /** The first children appear one after another; the rest are below the screen anyway. */
+  static void cascade(ViewGroup list, int count, int step) {
+    if (still()) return;
+    int n = Math.min(count, list.getChildCount());
+    for (int i = 0; i < n; i++) {
+      View v = list.getChildAt(i);
+      settle(v);
+      v.setAlpha(0);
+      v.setTranslationY(dp(14));
+      v.animate()
+          .alpha(1)
+          .translationY(0)
+          .setStartDelay(i * (long) step)
+          .setDuration(GROUP)
+          .setInterpolator(EASE)
+          .withEndAction(() -> v.animate().setStartDelay(0))
+          .start();
+    }
+  }
+
+  /** Shrinks a view a little while it is pressed. */
+  static <T extends View> T springy(T v) {
+    StateListAnimator s = new StateListAnimator();
+    s.addState(new int[] {android.R.attr.state_pressed}, scale(.97f, PRESS));
+    s.addState(new int[] {}, scale(1, MED));
+    v.setStateListAnimator(s);
+    return v;
+  }
+
+  private static Animator scale(float to, int ms) {
+    ObjectAnimator a =
+        ObjectAnimator.ofPropertyValuesHolder(
+            (Object) null,
+            PropertyValuesHolder.ofFloat(View.SCALE_X, to),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, to));
+    a.setDuration(ms).setInterpolator(EASE);
+    return a;
+  }
+
   /** Fade and rise used for new content. */
   static void rise(View v, int ms) {
+    settle(v);
     v.setAlpha(0);
     v.setTranslationY(dp(10));
     v.animate().alpha(1).translationY(0).setDuration(ms).setInterpolator(EASE).start();

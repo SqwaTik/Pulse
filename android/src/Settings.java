@@ -51,26 +51,38 @@ final class Settings {
             new String[] {"Общие", "Маршруты", "Сеть", "Подписки"},
             index,
             i -> {
+              int side = i > tab ? 1 : -1;
               tab = i;
-              render(true);
+              render(side);
             });
     LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, dp(42));
     p.setMargins(dp(16), dp(2), dp(16), dp(4));
     page.addView(tabs, p);
     body = new FrameLayout(m);
     page.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
-    render(false);
+    cascade(render(0), 12, 22);
     layer = m.stage.page(page, () -> layer = null);
   }
 
   /** Redraws the open tab after its data changed. */
   void refresh() {
-    if (layer != null) render(false);
+    if (layer != null) render(0);
   }
 
-  private void render(boolean animate) {
-    int y = !animate && body.getChildCount() > 0 ? body.getChildAt(0).getScrollY() : 0;
-    body.removeAllViews();
+  /** Shows the open tab; it comes from the given side and pushes the old one out. */
+  private LinearLayout render(int side) {
+    View old = body.getChildAt(body.getChildCount() - 1);
+    int y = side == 0 && old != null ? old.getScrollY() : 0;
+    if (side == 0 || still()) body.removeAllViews();
+    else if (old != null)
+      old.animate()
+          .alpha(0)
+          .translationX(-side * dp(48))
+          .setDuration(MED)
+          .setInterpolator(EASE)
+          .withLayer()
+          .withEndAction(() -> body.removeView(old))
+          .start();
     ScrollView scroll = new ScrollView(m);
     LinearLayout list = column(m);
     list.setPadding(dp(16), dp(4), dp(16), dp(28));
@@ -80,8 +92,19 @@ final class Settings {
     if (tab == 1) routing(list);
     if (tab == 2) network(list);
     if (tab == 3) subscriptions(list);
-    if (animate) rise(list, GROUP);
-    else if (y > 0) scroll.post(() -> scroll.scrollTo(0, y));
+    if (side != 0) {
+      scroll.setAlpha(0);
+      scroll.setTranslationX(side * dp(48));
+      scroll
+          .animate()
+          .alpha(1)
+          .translationX(0)
+          .setDuration(GROUP)
+          .setInterpolator(EASE)
+          .withLayer()
+          .start();
+    } else if (y > 0) scroll.post(() -> scroll.scrollTo(0, y));
+    return list;
   }
 
   private void section(LinearLayout list, String name) {
@@ -95,6 +118,7 @@ final class Settings {
   private LinearLayout line(LinearLayout list, String name, String hint) {
     LinearLayout v = row(m);
     v.setBackground(box(SURF, SURF_HI, 0, 10));
+    springy(v);
     v.setPadding(dp(14), dp(11), dp(14), dp(11));
     v.setMinimumHeight(dp(54));
     LinearLayout texts = column(m);
@@ -370,7 +394,7 @@ final class Settings {
         "Одновременно",
         "Больше — быстрее проверка; меньше — точнее на слабом интернете",
         "threads",
-        48,
+        Finder.THREADS,
         String::valueOf,
         8,
         16,
@@ -381,7 +405,7 @@ final class Settings {
     number(
         list,
         "Таймаут",
-        "Сколько ждать ответа, прежде чем считать сервер недоступным",
+        "Самое долгое ожидание ответа; если остальные быстрые — меньше",
         "timeout",
         3000,
         n -> n / 1000 + " с",

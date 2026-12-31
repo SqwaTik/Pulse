@@ -48,6 +48,11 @@ public final class AutoTest {
     eq(Auto.silent(208, 208, 4), false, "keep-alive only");
     eq(Auto.median(Arrays.asList(900, 100, 120)), 120, "outlier ignored");
     eq(Auto.median(Arrays.asList(100, 300)), 300, "pessimistic for two");
+    List<Long> times = Arrays.asList(300L, 200L, 250L, 400L, 900L);
+    eq(Auto.patience(times.subList(0, 4), 3000), 3000, "too few answers to judge");
+    eq(Auto.patience(times, 3000), 2000, "slowest answer and a resent packet");
+    eq(Auto.patience(times, 5000), 3000, "a long timeout is respected");
+    eq(Auto.patience(times, 1000), 1000, "never longer than the timeout");
     System.out.println("ok");
   }
 }

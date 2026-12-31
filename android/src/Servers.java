@@ -245,9 +245,7 @@ final class Servers extends LinearLayout {
   private View put(String id, java.util.function.Supplier<View> make) {
     View v = cache.get(id);
     if (v == null) cache.put(id, v = make.get());
-    v.animate().cancel();
-    v.setTranslationY(0);
-    v.setAlpha(1);
+    settle(v);
     column.addView(v, new LayoutParams(-1, dp(56)));
     return v;
   }
@@ -259,7 +257,14 @@ final class Servers extends LinearLayout {
     v.star = favourite;
     v.setContentDescription(text + ", " + n);
     v.invalidate();
+    settle(v);
     column.addView(v, new LayoutParams(-1, dp(38)));
+  }
+
+  /** The list appears together with its page. */
+  void enter() {
+    scroll.scrollTo(0, 0);
+    cascade(column, 14, 20);
   }
 
   private void glide(Map<View, Integer> tops) {
@@ -356,6 +361,7 @@ final class Servers extends LinearLayout {
         return;
       }
       setVisibility(VISIBLE);
+      if (show && part == 0) cascade(this, 12, 16);
       anim = ValueAnimator.ofFloat(part, to).setDuration(GROUP);
       anim.setInterpolator(EASE);
       anim.addUpdateListener(
@@ -429,13 +435,15 @@ final class Servers extends LinearLayout {
     private final Node node;
     String group = "";
     private String name = "", sub = "", right = "";
-    private int rightTone = FAINT;
+    private String gone = "";
+    private int rightTone = FAINT, goneTone = FAINT;
     private boolean fav;
     private float touch = -1;
     private final TextPaint title = paint(14, semi),
         small = paint(12, regular),
         value = paint(12.5f, semi);
     private final Anim on = new Anim(this, 0, FAST), turn = new Anim(this, 0, GROUP);
+    private final Anim swap = new Anim(this, 1, GROUP), pop = new Anim(this, 1, 300);
 
     Row(Context c, int kind, Fold fold, Node node) {
       super(c, "", null);
@@ -544,6 +552,16 @@ final class Servers extends LinearLayout {
       on.to(active ? 1 : 0);
       if (n.equals(name) && s.equals(sub) && r.equals(right) && t == rightTone && star == fav)
         return;
+      if (!r.equals(right) && isShown()) {
+        gone = right;
+        goneTone = rightTone;
+        swap.jump(0);
+        swap.to(1);
+      }
+      if (star && !fav && isShown()) {
+        pop.jump(0);
+        pop.to(1);
+      }
       name = n;
       sub = s;
       right = r;
@@ -562,6 +580,8 @@ final class Servers extends LinearLayout {
       float w = getWidth(), h = getHeight(), cy = h / 2, a = on.get(), p = press.get();
       float in = dp(8), x = in + dp(12), end = w - in - dp(12);
       if (kind == 1) a = 0;
+      float squeeze = 1 - .02f * p;
+      c.scale(squeeze, squeeze, w / 2, cy);
       rect.set(in, dp(1), w - in, h - dp(1));
       if (a > 0) {
         fill.setColor(fade(SURF_HI, a));
@@ -604,23 +624,30 @@ final class Servers extends LinearLayout {
           c.drawCircle(x, cy, dp(2.5f) + dp(1) * a, fill);
           x += dp(26);
         }
+        float jump = pop.get();
         Ui.icon(
             c,
             fav ? R.drawable.ic_starfill : R.drawable.ic_star,
             end - dp(8),
             cy,
-            17,
+            17 * (1 + 1.6f * jump * (1 - jump)),
             fav ? AMBER : FOCUS);
         end -= dp(34);
         if (a > 0) {
-          Ui.icon(c, R.drawable.ic_check, end - dp(8), cy, 16, fade(TEXT, a));
+          Ui.icon(c, R.drawable.ic_check, end - dp(8), cy, 16 * a, fade(TEXT, a));
           end -= dp(24) * a;
         }
+      }
+      // A new delay rises in while the old one leaves.
+      float t = swap.get();
+      if (t < 1 && !gone.isEmpty()) {
+        TextPaint gp = goneTone == FAINT ? small : value;
+        Ui.draw(c, gone, end - gp.measureText(gone), cy - dp(9) * t, gp, fade(goneTone, 1 - t));
       }
       if (!right.isEmpty()) {
         TextPaint rp = rightTone == FAINT ? small : value;
         end -= rp.measureText(right);
-        Ui.draw(c, right, end, cy, rp, rightTone);
+        Ui.draw(c, right, end, cy + dp(9) * (1 - t), rp, fade(rightTone, t));
         end -= dp(10);
       }
       float line = kind == 3 ? dp(8) : dp(9);

@@ -6,6 +6,9 @@ import java.util.*;
 final class Auto {
   static final long FRESH = 24 * 3600 * 1000L, FULL = 6 * 3600 * 1000L, PENALTY = 5 * 60 * 1000L;
 
+  /** What a lost packet costs. */
+  private static final int RESEND_MS = 1100;
+
   static final class Mark {
     final int ms;
     final long at;
@@ -79,6 +82,18 @@ final class Auto {
    */
   static boolean silent(long txBytes, long rxBytes, long rxPackets) {
     return txBytes - rxBytes > 200 && rxBytes <= rxPackets * 80;
+  }
+
+  /**
+   * How long to wait for an answer. When most servers have answered, the others get the same time
+   * and a resent packet on top, instead of the whole timeout.
+   */
+  static int patience(List<Long> times, int timeout) {
+    if (times.size() < 5) return timeout;
+    List<Long> sorted = new ArrayList<>(times);
+    Collections.sort(sorted);
+    long most = sorted.get(sorted.size() * 9 / 10) + RESEND_MS;
+    return (int) Math.min(timeout, Math.max(timeout * 6L / 10, most));
   }
 
   static int median(List<Integer> samples) {

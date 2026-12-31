@@ -71,6 +71,7 @@ public final class Main extends Activity {
     home.attach(servers);
     stage.home(home);
     setContentView(stage);
+    if (saved == null) home.enter();
 
     boolean update = Updates.OPEN.equals(getIntent().getAction());
     PackageInfo installed = Updates.installed(this);
@@ -224,6 +225,7 @@ public final class Main extends Activity {
               list = null;
               servers.clearSearch();
             });
+    servers.enter();
   }
 
   /** Starts a check of all servers, or stops the running one. */

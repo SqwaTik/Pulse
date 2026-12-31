@@ -49,7 +49,19 @@ final class Widgets {
   static final class IconButton extends Tap {
     int icon, color = MUTED;
     float size = 18;
-    private final Anim badge = new Anim(this, 0, MED);
+    private final Anim badge = new Anim(this, 0, MED), turn = new Anim(this, 1, 450);
+
+    /** Degrees the icon makes when it is tapped. */
+    float spin;
+
+    @Override
+    public boolean performClick() {
+      if (spin != 0) {
+        turn.jump(0);
+        turn.to(1);
+      }
+      return super.performClick();
+    }
 
     IconButton(Context c, int icon, String description, Runnable action) {
       super(c, description, action);
@@ -73,7 +85,10 @@ final class Widgets {
       rect.set(cx - r, cy - r, cx + r, cy + r);
       fill.setColor(fade(SURF_HI, p));
       c.drawRoundRect(rect, dp(9), dp(9), fill);
-      Ui.icon(c, icon, cx, cy, size, mix(color, TEXT, p));
+      c.save();
+      c.rotate(spin * turn.get(), cx, cy);
+      Ui.icon(c, icon, cx, cy, size * (1 - .1f * p), mix(color, TEXT, p));
+      c.restore();
       float b = badge.get();
       if (b > 0) {
         fill.setColor(GREEN);
@@ -110,7 +125,7 @@ final class Widgets {
 
     @Override
     protected void onDraw(Canvas c) {
-      float b = busy.get(), s = dp(1.5f) * press.get(), w = getWidth(), h = getHeight();
+      float b = busy.get(), s = dp(3) * press.get(), w = getWidth(), h = getHeight();
       float r = dp(12);
       rect.set(s, s, w - s, h - s);
       fill.setStyle(Paint.Style.FILL);
@@ -160,8 +175,7 @@ final class Widgets {
     private final String label;
     private final TextPaint small = paint(12, regular), big = paint(20, semi);
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Anim lit = new Anim(this, 0, MED);
-    private String value = "0", unit = "КБ/с";
+    private final Anim lit = new Anim(this, 0, MED), amount = new Anim(this, 0, 600);
 
     Stat(Context c, int icon, String label) {
       super(c);
@@ -170,18 +184,21 @@ final class Widgets {
     }
 
     void set(boolean live, double bytes) {
-      double kb = bytes / 1024;
-      String v =
-          kb >= 1024
-              ? String.format(java.util.Locale.ROOT, "%.1f", kb / 1024)
-              : String.valueOf(Math.round(kb));
-      String u = kb >= 1024 ? "МБ/с" : "КБ/с";
       lit.to(live ? 1 : 0);
-      if (v.equals(value) && u.equals(unit)) return;
-      value = v;
-      unit = u;
-      setContentDescription(label + " " + v + " " + u);
-      invalidate();
+      float kb = Math.round(bytes / 1024);
+      if (kb == amount.target() && getContentDescription() != null) return;
+      amount.to(kb);
+      setContentDescription(label + " " + value(kb) + " " + unit(kb));
+    }
+
+    private static String value(float kb) {
+      return kb >= 1024
+          ? String.format(java.util.Locale.ROOT, "%.1f", kb / 1024)
+          : String.valueOf(Math.round(kb));
+    }
+
+    private static String unit(float kb) {
+      return kb >= 1024 ? "МБ/с" : "КБ/с";
     }
 
     @Override
@@ -192,8 +209,10 @@ final class Widgets {
       Ui.icon(c, icon, x + dp(7), dp(21), 14, MUTED);
       Ui.draw(c, label, x + dp(20), dp(21), small, MUTED);
       float base = h - dp(23);
+      float kb = amount.get();
+      String value = value(kb);
       Ui.draw(c, value, x, base, big, mix(FAINT, TEXT, lit.get()));
-      Ui.draw(c, unit, x + big.measureText(value) + dp(6), base + dp(2.5f), small, MUTED);
+      Ui.draw(c, unit(kb), x + big.measureText(value) + dp(6), base + dp(2.5f), small, MUTED);
     }
   }
 
@@ -244,7 +263,7 @@ final class Widgets {
       c.drawCircle(cx, cy, dp(4), dot);
       CharSequence line =
           TextUtils.ellipsize(label, text, getWidth() - dp(22), TextUtils.TruncateAt.END);
-      Ui.draw(c, line, dp(22), cy, text, tone);
+      Ui.draw(c, line, dp(22), cy + dp(6) * (1 - t), text, fade(tone, .2f + .8f * t));
     }
   }
 
@@ -298,7 +317,7 @@ final class Widgets {
 
     @Override
     protected void onDraw(Canvas c) {
-      float s = dp(1) * press.get(), w = getWidth(), h = getHeight();
+      float s = dp(2) * press.get(), w = getWidth(), h = getHeight();
       rect.set(s, s, w - s, h - s);
       fill.setStyle(Paint.Style.FILL);
       int pressed = surface == LIGHT ? 0xffd4d4d8 : mix(surface, 0xffffffff, .06f);
@@ -336,7 +355,7 @@ final class Widgets {
 
   static final class Toggle extends View {
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Anim on = new Anim(this, 0, FAST);
+    private final Anim on = new Anim(this, 0, MED);
 
     Toggle(Context c, boolean value) {
       super(c);
@@ -358,7 +377,9 @@ final class Widgets {
       fill.setColor(mix(0xff2a2a31, TEXT, t));
       c.drawRoundRect(0, 0, w, h, h / 2, h / 2, fill);
       fill.setColor(mix(MUTED, BG, t));
-      c.drawCircle(h / 2 + (w - h) * t, h / 2, h / 2 - dp(3), fill);
+      // The knob stretches on its way.
+      float x = h / 2 + (w - h) * t, r = h / 2 - dp(3), half = r + dp(3) * 4 * t * (1 - t);
+      c.drawRoundRect(x - half, h / 2 - r, x + half, h / 2 + r, r, r, fill);
     }
   }
 

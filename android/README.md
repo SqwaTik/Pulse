@@ -14,7 +14,7 @@ is unavailable. Android backups are disabled for app data.
 The app and JobScheduler share a 30-minute update check interval. Android may
 defer background jobs. The latest stable GitHub release must contain Pulse.apk
 with a SHA-256 digest. For a new build under an existing tag, include a line
-such as `Android build: 22` matching versionCode in the release notes.
+such as `Android build: 23` matching versionCode in the release notes.
 Build 20 needs a manual upgrade because it only compares version names.
 
 ## Routing

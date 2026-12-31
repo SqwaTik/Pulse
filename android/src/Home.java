@@ -47,6 +47,7 @@ final class Home extends FrameLayout {
     update.setVisibility(GONE);
     top.addView(update, -2, dp(36));
     gear = new Widgets.IconButton(m, R.drawable.ic_settings, "Настройки", () -> m.settings.open(0));
+    gear.spin = 90;
     top.addView(gear, dp(48), dp(48));
     add(all, top, 56, 0);
     split = new LinearLayout(m);
@@ -109,6 +110,11 @@ final class Home extends FrameLayout {
   public void setPadding(int left, int top, int right, int bottom) {
     all.setPadding(left, top, right, bottom);
     backdrop.invalidate();
+  }
+
+  /** First appearance after a cold start. */
+  void enter() {
+    cascade(panel, panel.getChildCount(), 30);
   }
 
   private void gap(float weight) {
@@ -200,6 +206,8 @@ final class Home extends FrameLayout {
   private final class Backdrop extends View {
     private final Paint tile = new Paint(Paint.FILTER_BITMAP_FLAG), light = new Paint();
     private final Anim lit = new Anim(this, 0, 600), blend = new Anim(this, 1, 600);
+    private final Anim wave = new Anim(this, 1, 1400);
+    private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Matrix matrix = new Matrix();
     private int from = 0xffffffff, tone = 0xffffffff, shaded;
     private RadialGradient glow;
@@ -214,12 +222,17 @@ final class Home extends FrameLayout {
       s.setLocalMatrix(matrix);
       tile.setShader(s);
       tile.setAlpha(11);
+      ring.setStyle(Paint.Style.STROKE);
     }
 
     void set(int color, boolean on, boolean breathe) {
       if (color != tone) {
         from = mix(from, tone, blend.get());
         tone = color;
+        if (color == GREEN && isLaidOut()) {
+          wave.jump(0);
+          wave.to(1);
+        }
         blend.jump(0);
         blend.to(1);
       }
@@ -249,7 +262,8 @@ final class Home extends FrameLayout {
       float content = Math.min(panel.getWidth(), dp(440)), r = content * 1.05f;
       float cx = wide ? w - (w - dp(368)) / 2 : w / 2;
       matrix.setScale(r, r * .78f);
-      matrix.postTranslate(cx, connect.getTop() + dp(56) + all.getPaddingTop());
+      float cy = connect.getTop() + dp(56) + all.getPaddingTop();
+      matrix.postTranslate(cx, cy);
       glow.setLocalMatrix(matrix);
       light.setShader(glow);
       float a = .04f + .08f * lit.get();
@@ -259,6 +273,15 @@ final class Home extends FrameLayout {
       }
       light.setAlpha(Math.round(a * 255));
       c.drawRect(0, 0, w, h, light);
+      // Two rings run out from the button when the connection is confirmed.
+      float t = wave.get();
+      for (int i = 0; i < 2 && t < 1; i++) {
+        float part = Math.max(0, (t - i * .25f) / (1 - i * .25f));
+        if (part == 0) continue;
+        ring.setStrokeWidth(dp(2) + dp(10) * (1 - part));
+        ring.setColor(fade(GREEN, .28f * (1 - part)));
+        c.drawCircle(cx, cy + dp(28), dp(40) + r * part, ring);
+      }
     }
   }
 
@@ -371,6 +394,7 @@ final class Home extends FrameLayout {
     Card(Context c) {
       super(c);
       setBackground(box(0x660e0e11, SURF, BORDER_HI, 12));
+      springy(this);
       setOnClickListener(v -> m.subscription());
       LinearLayout texts = column(c);
       texts.setGravity(Gravity.CENTER_VERTICAL);
